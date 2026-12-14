@@ -4,6 +4,7 @@ import io
 import json
 import sys
 import tempfile
+import time
 import unittest
 from copy import deepcopy
 from pathlib import Path
@@ -16,6 +17,7 @@ from corridor.host import (
     PEERS_PER_SET,
     WG,
     ControlPlane,
+    Entrance,
     Host,
     Installer,
     NoRedirect,
@@ -292,6 +294,20 @@ class UpdateTests(unittest.TestCase):
             finally:
                 self.reported, self.applied = reported, applied
 
+    def test_the_hub_asks_for_its_desk_hostname_and_reports_its_entrance(self):
+        served = {"name": "desk.example.test", "expires": "2027-03-01", "error": None}
+        (self.state / "entrance.json").write_text(json.dumps({**served, "tried": "desk.example.test"}))
+        self.update(snapshot=dict(SNAPSHOT, desk_hostname="desk.example.test"))
+        self.assertEqual(json.loads((self.state / "desk.json").read_text()), {"name": "desk.example.test"})
+        self.assertEqual(self.reported.call_args.kwargs["entrance"], served)
+        written = (self.state / "desk.json").stat().st_mtime_ns
+        self.update(snapshot=dict(SNAPSHOT, desk_hostname="desk.example.test"))
+        self.assertEqual(
+            (self.state / "desk.json").stat().st_mtime_ns, written
+        )  # the path unit sees changes only
+        self.update(snapshot=dict(SNAPSHOT, revision=4))
+        self.assertEqual(json.loads((self.state / "desk.json").read_text()), {"name": None})
+
     def test_a_second_update_stops_while_one_runs(self):
         fetch = Mock()
         with (self.state / "lock").open("a") as lock:
@@ -305,7 +321,7 @@ class UpdateTests(unittest.TestCase):
         with self.assertRaises(OSError):
             self.update(apply=OSError)
         self.assertEqual(json.loads((self.state / "revision.json").read_text())["revision"], 3)
-        self.reported.assert_called_once_with(3, None, handshakes=None, wake=False)
+        self.reported.assert_called_once_with(3, None, handshakes=None, wake=False, entrance=None)
 
     def test_unavailable_control_plane_does_not_apply_cached_membership(self):
         with (
@@ -321,7 +337,7 @@ class UpdateTests(unittest.TestCase):
             self.update(report=OSError("report unreachable"))
         self.applied.assert_called_once_with(SNAPSHOT)
         self.reported.assert_called_once_with(
-            3, WireGuard.digest(SNAPSHOT), handshakes={key(2): 1700000000}, wake=False
+            3, WireGuard.digest(SNAPSHOT), handshakes={key(2): 1700000000}, wake=False, entrance=None
         )
 
     def test_spokes_report_a_ping_to_the_hub(self):
@@ -483,10 +499,20 @@ class InstallerTests(unittest.TestCase):
             patcher = patch.object(agent, attribute, self.paths[name])
             patcher.start()
             self.addCleanup(patcher.stop)
+        self.root = root
         self.entrance = root / "nginx" / "corridor-desk.conf"
+        self.letsencrypt = root / "letsencrypt"
         # Tools found at these paths are installed: an existing file stands in for each.
         tools = (("NGINX", sys.executable), ("WG", sys.executable), ("NFT", sys.executable))
-        for attribute, value in (("ENTRANCE", self.entrance), *tools):
+        certbot = (
+            ("CERTBOT", sys.executable),
+            ("OPENSSL", "openssl"),
+            ("DPKG_QUERY", "dpkg-query"),
+            ("LETSENCRYPT", self.letsencrypt),
+            ("CERTBOT_FOLDERS", (self.letsencrypt, root / "certbot-lib", root / "certbot-log")),
+            ("DNS_CREDENTIALS", self.paths["config"] / "dns.ini"),
+        )
+        for attribute, value in (("ENTRANCE", self.entrance), *tools, *certbot):
             patcher = patch.object(agent, attribute, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -496,15 +522,37 @@ class InstallerTests(unittest.TestCase):
         (self.bench / "sites" / "common_site_config.json").write_text('{"socketio_port": 9100}')
         self.wake = str(self.bench / "sites" / "vpn.example" / "corridor" / "wake")
         self.nginx_test = 0
-        self.commands = []
+        self.commands, self.environments = [], []
+        self.certbot_error, self.dpkg_status = None, "installed"
 
-        def execute(_, *command, input=None, **kwargs):
+        def execute(_, *command, input=None, env=None, **kwargs):
             self.commands.append(command)
+            self.environments.append(env)
+            if command[:2] == (sys.executable, "certonly"):
+                if self.certbot_error:
+                    return SimpleNamespace(
+                        stdout="",
+                        stderr=f"Saving debug log to x\n{self.certbot_error}\n{self.certbot_error}\nAsk for help\n",
+                        returncode=1,
+                    )
+                live = self.letsencrypt / "live" / "corridor-desk"
+                live.mkdir(parents=True, exist_ok=True)
+                (live / "fullchain.pem").write_text(command[command.index("-d") + 1])
+                return SimpleNamespace(stdout="", stderr="", returncode=0)
+            if command[0] == "openssl":  # the fake certificate file holds its name
+                name = Path(command[-1]).read_text()
+                output = (
+                    f"notAfter=Mar  1 12:00:00 2027 GMT\nX509v3 Subject Alternative Name:\n    DNS:{name}\n"
+                )
+                return SimpleNamespace(stdout=output, returncode=0)
+            if command[0] == "dpkg-query":
+                return SimpleNamespace(stdout=self.dpkg_status, returncode=0)
             output = {"genkey": "private-key", "pubkey": key(5)}.get(
                 command[1] if len(command) > 1 else "", ""
             )
             returncode = self.nginx_test if command[:2] == (sys.executable, "-t") else 0
-            return SimpleNamespace(stdout=output + "\n", returncode=returncode)
+            stderr = 'nginx: [emerg] unknown directive "x"\nnginx: test failed\n' if returncode else ""
+            return SimpleNamespace(stdout=output + "\n", stderr=stderr, returncode=returncode)
 
         patcher = patch.object(WireGuard, "execute", execute)
         patcher.start()
@@ -620,6 +668,9 @@ class InstallerTests(unittest.TestCase):
             service,
         )
         self.assertIn(f"PathChanged={wake}\n", (self.paths["units"] / "corridor-update.path").read_text())
+        entrance_path = (self.paths["units"] / "corridor-entrance.path").read_text()
+        self.assertIn("PathChanged=/var/lib/corridor/desk.json\n", entrance_path)
+        self.assertIn(("/usr/bin/systemctl", "restart", "corridor-entrance.timer"), self.commands)
         self.assertIn("StartLimitIntervalSec=0\n", service)  # a burst of wakes must not stop the path unit
         self.assertIn(("/usr/bin/systemctl", "restart", "corridor-update.path"), self.commands)
         # Forwarding, then the firewall with this network's subnet, loaded before the tunnel comes up.
@@ -764,6 +815,155 @@ class InstallerTests(unittest.TestCase):
             ):
                 Installer().enroll("https://vpn.example", "hub-1", "key:once", wake=wake)
             enroll.assert_not_called()
+
+    def hub_config(self, **extra):
+        return {
+            "interface": "cor0",
+            "topology": "hub",
+            "wake": self.wake,
+            "site": "vpn.example",
+            "address": "100.100.64.1",
+            "url": "http://127.0.0.1:8000",
+            **extra,
+        }
+
+    def serve(self, name, **config):
+        state = self.root / "state"
+        state.mkdir(exist_ok=True)
+        (state / "desk.json").write_text(json.dumps({"name": name}))
+        self.commands.clear()
+        self.environments.clear()
+        return Entrance(self.hub_config(**config), state).serve()
+
+    def certbot_runs(self):
+        return [command for command in self.commands if command[:2] == (sys.executable, "certonly")]
+
+    def test_the_entrance_serves_https_once_desk_hostname_has_its_certificate(self):
+        self.assertEqual(self.serve(None), {"name": None, "expires": None, "error": None})
+        self.assertIn(
+            "listen 100.100.64.1:80;\n    server_name _;\n    client_max_body_size", self.entrance.read_text()
+        )
+        self.assertIn("host.py dns", self.serve("desk.example.test")["error"])
+        self.assertNotIn("443", self.entrance.read_text())
+
+        served = self.serve("desk.example.test", dns_plugin="cloudflare")
+        self.assertEqual(served, {"name": "desk.example.test", "expires": "2027-03-01", "error": None})
+        [certbot] = self.certbot_runs()
+        for argument in ("--non-interactive", "--dns-cloudflare", "systemctl reload nginx"):
+            self.assertIn(argument, certbot)
+        self.assertEqual(certbot[certbot.index("--cert-name") + 1], "corridor-desk")
+        self.assertEqual(certbot[certbot.index("-d") + 1], "desk.example.test")
+        credentials = certbot[certbot.index("--dns-cloudflare-credentials") + 1]
+        self.assertEqual(credentials, str(self.paths["config"] / "dns.ini"))
+        entrance = self.entrance.read_text()
+        for line in (
+            "return 301 https://desk.example.test$request_uri;",
+            "listen 100.100.64.1:443 ssl http2;",
+            f"ssl_certificate {self.letsencrypt}/live/corridor-desk/fullchain.pem;",
+            f"ssl_certificate_key {self.letsencrypt}/live/corridor-desk/privkey.pem;",
+            'add_header Strict-Transport-Security "max-age=31536000" always;',
+            "proxy_set_header X-Forwarded-Proto $scheme;",
+            "proxy_set_header Origin $scheme://$http_host;",
+        ):
+            self.assertIn(line, entrance)
+        self.assertLess(
+            self.commands.index((sys.executable, "-t")),
+            self.commands.index(("/usr/bin/systemctl", "reload", "nginx")),
+        )
+
+        self.serve("desk.example.test", dns_plugin="cloudflare")
+        self.assertEqual(self.certbot_runs(), [])  # the certificate on disk already has the name
+        served = self.serve("other.example.test", dns_plugin="route53")
+        self.assertEqual(served["name"], "other.example.test")
+        [certbot] = self.certbot_runs()
+        self.assertNotIn("--dns-route53-credentials", certbot)
+        environment = self.environments[self.commands.index(certbot)]
+        self.assertEqual(environment, {"AWS_SHARED_CREDENTIALS_FILE": str(self.paths["config"] / "dns.ini")})
+
+    def test_a_failed_certificate_keeps_http_and_waits_an_hour(self):
+        self.certbot_error = "DNS problem: NXDOMAIN looking up TXT"
+        served = self.serve("desk.example.test", dns_plugin="cloudflare")
+        self.assertEqual(served["error"], "DNS problem: NXDOMAIN looking up TXT")
+        self.assertIsNone(served["name"])
+        self.assertNotIn("443", self.entrance.read_text())
+        self.assertEqual(self.serve("desk.example.test", dns_plugin="cloudflare")["error"], served["error"])
+        self.assertEqual(self.certbot_runs(), [])
+        self.serve("other.example.test", dns_plugin="cloudflare")
+        self.assertEqual(len(self.certbot_runs()), 1)  # a new name tries at once
+        self.certbot_error = (
+            "Domain: other.example.test\nDetail: DNS problem: SERVFAIL\nHint: check the TXT record"
+        )
+        with patch.object(agent.time, "time", return_value=time.time() + 3601):
+            self.assertEqual(
+                self.serve("other.example.test", dns_plugin="cloudflare")["error"],
+                "Detail: DNS problem: SERVFAIL",
+            )
+        self.certbot_error = None
+        with patch.object(agent.time, "time", return_value=time.time() + 7202):
+            self.assertIsNone(self.serve("other.example.test", dns_plugin="cloudflare")["error"])
+
+    def test_the_entrance_reports_an_nginx_rejection(self):
+        self.nginx_test = 1
+        with self.assertRaises(ValueError):
+            self.serve(None)
+        record = json.loads((self.root / "state" / "entrance.json").read_text())
+        self.assertEqual(
+            record["error"], 'nginx rejected the VPN Desk entrance: nginx: [emerg] unknown directive "x"'
+        )
+        self.assertEqual(Entrance.get_served(self.root / "state")["error"], record["error"])
+
+    def test_dns_setup_installs_the_plugin_and_keeps_its_credentials_root_only(self):
+        credentials = self.root / "cloudflare.ini"
+        credentials.write_text("dns_cloudflare_api_token = secret\n")
+        config_path = self.paths["config"] / "host.json"
+        self.paths["config"].mkdir()
+        config_path.write_text(json.dumps(self.hub_config()))
+        for config, plugin, missing in (
+            (dict(self.hub_config(), topology="spoke"), "cloudflare", {"CERTBOT": sys.executable}),
+            (self.hub_config(), "godaddy", {"CERTBOT": sys.executable}),
+            (self.hub_config(), "cloudflare", {"CERTBOT": "/nonexistent/certbot"}),
+        ):
+            with (
+                self.subTest(plugin=plugin, missing=missing),
+                patch.multiple(agent, **missing),
+                self.assertRaises(agent.MissingRequirement),
+            ):
+                Installer().setup_dns(config, config_path, plugin, credentials)
+        self.dpkg_status = "not-installed"
+        with patch.object(agent, "APT_GET", sys.executable):
+            Installer().setup_dns(self.hub_config(), config_path, "cloudflare", credentials)
+        apt = ("/usr/bin/env", "DEBIAN_FRONTEND=noninteractive", sys.executable)
+        self.assertIn((*apt, "install", "-y", "-q", "python3-certbot-dns-cloudflare"), self.commands)
+        stored = self.paths["config"] / "dns.ini"
+        self.assertEqual(stored.read_text(), credentials.read_text())
+        self.assertEqual(stored.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(config_path.read_text())["dns_plugin"], "cloudflare")
+        self.assertTrue((self.root / "certbot-log").is_dir())
+        self.assertEqual(
+            self.commands[-1], ("/usr/bin/systemctl", "start", "--no-block", "corridor-entrance.service")
+        )
+
+    def test_upgrade_reloads_changed_hub_firewall_rules(self):
+        restart = ("/usr/bin/systemctl", "restart", "corridor-firewall.service")
+        installer = Installer()
+        for previous, reloads in ((None, False), ("same", False), ("old rules", True)):
+            with self.subTest(previous=previous):
+                if previous == "old rules":
+                    (self.paths["config"] / "hub.nft").write_text(previous)
+                self.commands.clear()
+                installer.install_hub_system("cor0", WireGuard.parse_subnet("100.100.64.0/24"))
+                self.assertEqual(restart in self.commands, reloads)
+                if reloads:
+                    self.assertEqual(
+                        self.commands[-1],
+                        ("/usr/bin/systemctl", "start", "--no-block", "corridor-update.service"),
+                    )
+        self.assertIn(
+            'iifname "cor0" tcp dport { 80, 443 } accept', (self.paths["config"] / "hub.nft").read_text()
+        )
+        self.assertIn(
+            "net.ipv4.ip_nonlocal_bind=1\n", (self.paths["sysctl"] / "90-corridor.conf").read_text()
+        )
 
     def test_agent_download_must_be_python(self):
         response = io.BytesIO(b"<html>error</html>")

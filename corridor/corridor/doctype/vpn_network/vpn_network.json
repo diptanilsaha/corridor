@@ -127,7 +127,7 @@
       "fieldname": "desk_hostname",
       "label": "Desk Hostname",
       "fieldtype": "Data",
-      "description": "A public DNS name for the hub's VPN address, such as desk.example.com. The hub gets its certificate and serves Desk over HTTPS. Empty: Desk is at http://<hub VPN address>."
+      "description": "A public DNS name for the hub's VPN address, such as desk.example.com. The hub gets its certificate and serves Desk over HTTPS. Empty: Desk is at http://<hub VPN address>. See HTTPS entrance in the host guide."
     },
     {
       "fieldname": "desk_certificate_name",
