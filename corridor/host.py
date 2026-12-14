@@ -27,6 +27,8 @@ SNAPSHOT_FIELDS = {
     "peers",
     "access",
 }
+# The hub's snapshot also has `desk_hostname` once a manager sets it.
+HUB_FIELDS = {"desk_hostname"}
 PEER_FIELDS = {"public_key", "address", "endpoint", "allowed_ips"}
 ACCESS_FIELDS = {"restricted", "services", "rules"}
 RULE_FIELDS = {"source", "destination", "ports"}
@@ -293,6 +295,22 @@ class WireGuard:
         return address
 
     @staticmethod
+    def parse_hostname(value) -> str:
+        """A DNS name of two labels or more. The last label has a letter, so an IP address fails."""
+        if not isinstance(value, str):
+            raise TypeError("Expected a hostname")
+        name = value.strip().lower().rstrip(".")
+        labels = name.split(".")
+        if (
+            len(name) > 253
+            or len(labels) < 2
+            or not re.search("[a-z]", labels[-1])
+            or not all(re.fullmatch("[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels)
+        ):
+            raise ValueError("Enter a hostname such as desk.example.com")
+        return name
+
+    @staticmethod
     def parse_endpoint(value) -> str:
         """`ipv4:port` or `[ipv6]:port`, normalized as `wg show` prints it."""
         if not isinstance(value, str):
@@ -510,7 +528,7 @@ class Host:
 
     def validate(self, snapshot: dict):
         """Reject the whole snapshot before any peer changes."""
-        if set(snapshot) != SNAPSHOT_FIELDS:
+        if not SNAPSHOT_FIELDS <= set(snapshot) <= SNAPSHOT_FIELDS | HUB_FIELDS:
             raise ValueError("Unexpected configuration fields")
         if type(snapshot["version"]) is not int or snapshot["version"] != 3:
             raise ValueError("Unsupported configuration version")
@@ -521,6 +539,10 @@ class Host:
                 raise ValueError("Host identity or network changed; reprovision the host")
         if snapshot["topology"] not in ("hub", "spoke"):
             raise ValueError("Unknown topology")
+        if "desk_hostname" in snapshot:
+            if snapshot["topology"] != "hub":
+                raise ValueError("Only the hub serves Desk")
+            WireGuard.parse_hostname(snapshot["desk_hostname"])
         peers = snapshot["peers"]
         if not isinstance(peers, list) or len(peers) > MAX_PEERS:
             raise ValueError("Invalid peer list")

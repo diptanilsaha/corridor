@@ -7,7 +7,7 @@ from unittest.mock import patch
 import frappe
 from frappe.handler import run_doc_method
 from frappe.tests import IntegrationTestCase
-from frappe.utils import add_to_date, now_datetime
+from frappe.utils import add_days, add_to_date, now_datetime, today
 from werkzeug.wrappers import Request
 
 from corridor.corridor.doctype.vpn_network.vpn_network import VPNNetwork
@@ -128,6 +128,10 @@ class VPNTestCase(VPNRequests, IntegrationTestCase):
                 "access_control": 0,
                 "vpn_only_desk": 0,
                 "onboarding_minutes": 30,
+                "desk_hostname": None,
+                "desk_certificate_name": None,
+                "desk_certificate_expires": None,
+                "desk_certificate_error": None,
             },
         )
         for email, role in ROLES.items():
@@ -319,6 +323,69 @@ class TestVPNNetwork(VPNTestCase):
         self.assertFalse(candidate["done"])
         self.assertEqual(candidate["server"], self.hub.name)
         self.assertEqual(candidate["endpoints"], ["203.0.113.10:51820", "[2001:db8::10]:51820"])
+
+    def test_desk_moves_to_https_once_the_hub_serves_a_certificate_for_its_hostname(self):
+        def network():
+            return frappe.get_doc("VPN Network")
+
+        def entrance(name="desk.example.test", days=60, error=None):
+            self.report_hub(entrance={"name": name, "expires": add_days(today(), days), "error": error})
+
+        with patch.dict(frappe.conf, {"host_name": "https://vpn.example.test"}):
+            for name in ("desk", "100.100.0.1", "desk_1.example.test", "vpn.example.test"):
+                with self.subTest(name=name), self.assertRaises(frappe.ValidationError):
+                    self.save_network(desk_hostname=name)
+        frappe.db.set_value("VPN Server", self.hub.name, "agent_outdated", 1)
+        with self.assertRaises(frappe.ValidationError):  # older agents refuse the field
+            self.save_network(desk_hostname="desk.example.test")
+        frappe.db.set_value("VPN Server", self.hub.name, "agent_outdated", 0)
+
+        revision = self.revision()
+        self.save_network(desk_hostname="Desk.Example.test.")
+        self.assertEqual(self.revision(), revision + 1)
+        self.assertEqual(self.hub_configuration()["desk_hostname"], "desk.example.test")
+        atlas = self.server(SPOKE, key(2), label="atlas")
+        self.assertNotIn("desk_hostname", self.call(SPOKE, "VPN Server", atlas.name, "get_configuration"))
+        self.assertEqual(network().get_desk_url(), f"http://{self.hub.address}")
+
+        entrance()
+        self.assertEqual(self.hub_status(), "Current")
+        self.assertEqual(network().get_desk_url(), "https://desk.example.test")
+        self.assertIsNone(network().get_desk_certificate_problem())
+        entrance(days=10)
+        self.assertIn("expires", network().get_desk_certificate_problem())
+        entrance(error="DNS <b>problem</b>")
+        self.assertIn("DNS problem", network().get_desk_certificate_problem())
+        entrance(days=-1)
+        self.assertEqual(network().get_desk_url(), f"http://{self.hub.address}")
+
+        # The form cannot set what the hub reports, and a new name waits for its own certificate.
+        entrance()
+        self.save_network(desk_certificate_name="forged.example.test", desk_certificate_error="forged")
+        self.assertEqual(network().desk_certificate_name, "desk.example.test")
+        self.assertFalse(network().desk_certificate_error)
+        self.save_network(desk_hostname="other.example.test")
+        self.assertEqual(network().get_desk_url(), f"http://{self.hub.address}")
+
+        for actor, name, value in (
+            (SPOKE, atlas.name, {"name": None, "expires": None, "error": None}),
+            (HUB, self.hub.name, {"name": "100.100.0.1", "expires": None, "error": None}),
+            (HUB, self.hub.name, {"name": "Desk.example.test", "expires": None, "error": None}),
+            (HUB, self.hub.name, {"name": None, "expires": "20270101", "error": None}),
+            (HUB, self.hub.name, {"name": None, "expires": None, "error": 1}),
+            (HUB, self.hub.name, {"name": None, "expires": None}),
+        ):
+            with self.subTest(actor=actor, entrance=value), self.assertRaises(frappe.ValidationError):
+                self.call(
+                    actor,
+                    "VPN Server",
+                    name,
+                    "report",
+                    revision=self.revision(),
+                    success=False,
+                    agent=WireGuard.agent_digest(),
+                    entrance=value,
+                )
 
     def test_a_hub_report_refreshes_open_network_forms(self):
         from corridor.corridor.doctype.vpn_server.vpn_server import HUB_REPORTED

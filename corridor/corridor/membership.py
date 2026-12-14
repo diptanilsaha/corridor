@@ -92,7 +92,7 @@ class Membership:
             ]
         else:
             peers = [entry(hub, network.hub_endpoint, network.subnet)]
-        return {
+        snapshot = {
             "version": 3,
             "topology": "hub" if is_hub else "spoke",
             "name": member.name,
@@ -103,6 +103,9 @@ class Membership:
             "peers": peers,
             "access": self.get_access() if is_hub else None,
         }
+        if is_hub and network.desk_hostname:  # only then, as older agents refuse unknown fields
+            snapshot["desk_hostname"] = network.desk_hostname
+        return snapshot
 
     def get_access(self) -> dict:
         """Hub rules: servers reach each other, devices reach servers, and nothing opens a device.

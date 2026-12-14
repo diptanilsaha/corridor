@@ -39,7 +39,7 @@ class TopologyTests(unittest.TestCase):
     def network(self, revision=1):
         network = VPNNetwork.__new__(VPNNetwork)
         network.subnet, network.revision, network.hub_endpoint = SUBNET, revision, self.endpoint
-        network.access_control = 0
+        network.access_control, network.desk_hostname = 0, None
         return network
 
     def membership(self, members=None, revision=1):

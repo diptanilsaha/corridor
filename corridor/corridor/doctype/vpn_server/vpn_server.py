@@ -1,6 +1,7 @@
 import ipaddress
 import re
 import shlex
+from datetime import date
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
@@ -255,9 +256,10 @@ class VPNServer(VPNMember):
         hub_ping: dict | None = None,
         handshakes: dict | None = None,
         wake: bool | None = None,
+        entrance: dict | None = None,
     ) -> dict:
         """Record applied state. Status compares its digest with current membership. The hub also sends
-        its peers' latest handshakes."""
+        its peers' latest handshakes and what its Desk entrance serves."""
         self.check_permission("agent")
         if revision < 1:
             frappe.throw(_("Expected a positive integer revision"))
@@ -266,14 +268,36 @@ class VPNServer(VPNMember):
         if hub_ping is not None and not self.is_hub_ping(hub_ping):
             frappe.throw(_("Expected the ping to the hub: reachable, and the round trip in milliseconds"))
         network = self.load_locked()
-        if (handshakes is not None or wake is not None) and self.name != network.hub:
-            frappe.throw(_("Only the hub reports handshakes and its wake file"))
+        if (handshakes is not None or wake is not None or entrance is not None) and self.name != network.hub:
+            frappe.throw(_("Only the hub reports handshakes, its wake file and its Desk entrance"))
         if handshakes is not None and not self.is_handshakes(handshakes):
             frappe.throw(_("Expected the hub's latest handshake per peer key, in Unix seconds"))
+        if entrance is not None and not self.is_entrance(entrance):
+            frappe.throw(_("Expected the Desk entrance: certificate name, expiry date and last error"))
         self.record_report(network, revision, digest if success else None, agent, hub_ping, wake)
         if handshakes:
             network.record_handshakes(handshakes)
+        if entrance is not None:
+            network.record_desk_certificate(entrance)
         return {"accepted": True}
+
+    @staticmethod
+    def is_entrance(entrance: dict) -> bool:
+        if set(entrance) != {"name", "expires", "error"}:
+            return False
+        name, expires, error = entrance["name"], entrance["expires"], entrance["error"]
+        try:
+            if name is not None and WireGuard.parse_hostname(name) != name:
+                return False
+            if expires is not None and not (
+                isinstance(expires, str)
+                and re.fullmatch(r"\d{4}-\d{2}-\d{2}", expires)
+                and date.fromisoformat(expires)
+            ):
+                return False
+        except (TypeError, ValueError):
+            return False
+        return error is None or isinstance(error, str)
 
     @staticmethod
     def is_handshakes(handshakes: dict) -> bool:

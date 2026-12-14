@@ -34,10 +34,12 @@ class VPNNetworkForm {
 	// Steps run in order: the first open one shows what to do, later ones wait. Hidden once all are done.
 	show_setup(steps) {
 		const frm = this.frm;
-		// The hub's problem stays in view after setup too.
+		// The hub's and its certificate's problems stay in view after setup too.
 		const { problem } = steps.find((step) => step.key === "agent");
+		const { certificate_problem } = steps.find((step) => step.key === "entrance");
 		frm.set_intro("");
 		if (problem) frm.set_intro(__("The hub is {0}. See the VPN Server list.", [__(problem)]), "red");
+		else if (certificate_problem) frm.set_intro(frappe.utils.escape_html(certificate_problem), "red");
 		const current = steps.find((step) => !step.done);
 		frm.toggle_display("setup_section", Boolean(current));
 		const wrapper = frm.get_field("setup").$wrapper.empty();

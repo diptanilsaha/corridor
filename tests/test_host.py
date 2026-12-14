@@ -100,14 +100,31 @@ class UpdateTests(unittest.TestCase):
             lambda d: d.update(access=dict(ACCESS, rules=[dict(ACCESS["rules"][0], ports="22; drop")])),
             lambda d: d.update(access=dict(ACCESS, rules=[dict(ACCESS["rules"][0], ports="22,22")])),
             lambda d: d.update(access=dict(ACCESS, rules=[dict(ACCESS["rules"][0], source="100.100.65.3")])),
+            lambda d: d.update(desk_hostname="100.100.64.1"),
+            lambda d: d.update(desk_name="desk.example.test"),
         ]
         self.host.validate(SNAPSHOT)
         self.host.validate(dict(SNAPSHOT, access=ACCESS))
+        self.host.validate(dict(SNAPSHOT, desk_hostname="desk.example.test"))
         for mutate in mutations:
             snapshot = deepcopy(SNAPSHOT)
             mutate(snapshot)
             with self.subTest(snapshot=snapshot), self.assertRaises((TypeError, ValueError)):
                 self.host.validate(snapshot)
+
+    def test_hostname_parser_normalizes_and_rejects_addresses(self):
+        self.assertEqual(WireGuard.parse_hostname(" Desk.Example.COM. "), "desk.example.com")
+        for name in (
+            "desk",
+            "100.100.0.1",
+            "-desk.example.com",
+            "desk_1.example.com",
+            "a..b",
+            None,
+            "a." * 127 + "com",
+        ):
+            with self.subTest(name=name), self.assertRaises((TypeError, ValueError)):
+                WireGuard.parse_hostname(name)
 
     def test_endpoint_parser_normalizes_and_rejects_commands_and_ports(self):
         self.assertEqual(WireGuard.parse_endpoint("192.0.2.1:051820"), "192.0.2.1:51820")
@@ -251,6 +268,8 @@ class UpdateTests(unittest.TestCase):
         ipv6 = dict(snapshot, peers=[dict(snapshot["peers"][0], endpoint="[2001:db8::1]:51820")])
         current = (key(1), "100.100.64.0/24", "[2001:db8::1]:51820", "25")
         self.assertEqual(self.apply(current, host=spoke, snapshot=ipv6), [])
+        with self.assertRaises(ValueError):
+            spoke.validate(dict(snapshot, desk_hostname="desk.example.test"))
 
     def test_wrong_interface_identity_prevents_mutation(self):
         with (
