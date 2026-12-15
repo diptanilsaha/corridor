@@ -11,6 +11,7 @@ from frappe.tests import IntegrationTestCase
 from frappe.utils import add_days, add_to_date, now_datetime, today
 from werkzeug.wrappers import Request
 
+from corridor.corridor.desk_entrance import DeskEntrance
 from corridor.corridor.doctype.vpn_network.vpn_network import VPNNetwork
 from corridor.corridor.membership import Membership
 from corridor.corridor.request_check import RequestCheck
@@ -333,6 +334,9 @@ class TestVPNNetwork(VPNTestCase):
         def network():
             return frappe.get_doc("VPN Network")
 
+        def desk():
+            return DeskEntrance(network())
+
         der = b"corridor test ca"
         ca = f"-----BEGIN CERTIFICATE-----\n{base64.b64encode(der).decode()}\n-----END CERTIFICATE-----\n"
         fingerprint = hashlib.sha256(der).hexdigest()
@@ -359,7 +363,7 @@ class TestVPNNetwork(VPNTestCase):
         loaded = self.act(ENGINEER, lambda: frappe.get_doc("VPN Device", device.name))
         loaded.run_method("onload")
         self.assertEqual(loaded.get_onload().get("ca_fingerprint"), fingerprint)
-        self.assertEqual(network().get_desk_url(), f"http://{self.hub.address}")
+        self.assertEqual(desk().get_url(), f"http://{self.hub.address}")
 
         revision = self.revision()
         self.save_network(https_entrance=1)
@@ -368,30 +372,30 @@ class TestVPNNetwork(VPNTestCase):
         self.assertNotIn("desk_hostname", self.hub_configuration())
         atlas = self.server(SPOKE, key(2), label="atlas")
         self.assertNotIn("https_entrance", self.call(SPOKE, "VPN Server", atlas.name, "get_configuration"))
-        self.assertEqual(network().get_desk_url(), f"http://{self.hub.address}")  # until the hub serves it
+        self.assertEqual(desk().get_url(), f"http://{self.hub.address}")  # until the hub serves it
         entrance()
         self.assertEqual(self.hub_status(), "Current")
-        self.assertEqual(network().get_desk_url(), f"https://{self.hub.address}")
-        self.assertIsNone(network().get_desk_certificate_problem())
+        self.assertEqual(desk().get_url(), f"https://{self.hub.address}")
+        self.assertIsNone(desk().certificate_problem)
 
         # A new name waits for the hub to serve it, even while the hub still reports the old entrance.
         self.save_network(desk_hostname="Desk.Example.test.")
         self.assertEqual(self.hub_configuration()["desk_hostname"], "desk.example.test")
         entrance()
-        self.assertEqual(network().get_desk_url(), f"http://{self.hub.address}")
+        self.assertEqual(desk().get_url(), f"http://{self.hub.address}")
         entrance(name="desk.example.test")
-        self.assertEqual(network().get_desk_url(), "https://desk.example.test")
+        self.assertEqual(desk().get_url(), "https://desk.example.test")
 
         entrance(name="desk.example.test", days=10)
-        self.assertIn("expires", network().get_desk_certificate_problem())
+        self.assertIn("expires", desk().certificate_problem)
         entrance(https=False, name="desk.example.test", error="req: <b>cannot</b> write")
-        self.assertIn("cannot write", network().get_desk_certificate_problem())
-        self.assertEqual(network().get_desk_url(), f"http://{self.hub.address}")
+        self.assertIn("cannot write", desk().certificate_problem)
+        self.assertEqual(desk().get_url(), f"http://{self.hub.address}")
         entrance(name="desk.example.test", days=-1)
-        self.assertEqual(network().get_desk_url(), f"http://{self.hub.address}")
+        self.assertEqual(desk().get_url(), f"http://{self.hub.address}")
         entrance(name="desk.example.test")
         self.save_network(https_entrance=0)
-        self.assertEqual(network().get_desk_url(), f"http://{self.hub.address}")
+        self.assertEqual(desk().get_url(), f"http://{self.hub.address}")
 
         # The form cannot set what the hub reports.
         self.save_network(desk_served_name="forged.example.test", desk_ca_fingerprint="forged")

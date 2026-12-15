@@ -52,6 +52,8 @@ ENTRANCE = Path("/etc/nginx/conf.d/corridor-desk.conf")
 CA_DAYS, CERTIFICATE_DAYS, RENEW_DAYS = 3650, 90, 30
 # A minimal config, so openssl adds no default extensions such as CA:TRUE to the entrance certificate.
 OPENSSL_CONFIG = "[req]\ndistinguished_name = dn\n[dn]\n"
+# What the hub reports about its Desk entrance.
+ENTRANCE_FIELDS = ("https", "name", "expires", "ca_certificate", "ca_fingerprint", "error")
 SITE_NAME = r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}"
 UPDATE_SERVICE = """[Unit]
 Description=Apply current Corridor membership
@@ -1047,8 +1049,7 @@ class Entrance:
             wanted = self.read(self.state / "desk.json")
             name = wanted.get("name") and WireGuard.parse_hostname(wanted["name"])
             # `name` tells the app which Desk Hostname this serves, so it never links to one still pending.
-            served = {"https": False, "name": name, "expires": None, "ca_certificate": None}
-            served.update(ca_fingerprint=None, error=None)
+            served = {**dict.fromkeys(ENTRANCE_FIELDS), "https": False, "name": name}
             try:
                 self.stage = "certificate"
                 served.update(self.keep_certificates(name))
@@ -1159,8 +1160,7 @@ class Entrance:
     def get_served(state: Path) -> dict | None:
         """What the entrance last served, for the hub's report. None before its first run."""
         record = Entrance.read(state / "entrance.json")
-        fields = ("https", "name", "expires", "ca_certificate", "ca_fingerprint", "error")
-        return {field: record.get(field) for field in fields} if record else None
+        return {field: record.get(field) for field in ENTRANCE_FIELDS} if record else None
 
     @staticmethod
     def read(path: Path) -> dict:

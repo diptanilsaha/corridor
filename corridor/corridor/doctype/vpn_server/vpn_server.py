@@ -1,9 +1,6 @@
-import base64
-import hashlib
 import ipaddress
 import re
 import shlex
-from datetime import date
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
@@ -15,6 +12,7 @@ from frappe.utils import add_to_date, cint, get_datetime, get_url, now_datetime
 
 import corridor.host
 from corridor.corridor.checklist import HUB_ADDRESSES
+from corridor.corridor.desk_entrance import DeskEntrance
 from corridor.corridor.doctype.vpn_network.vpn_network import VPNMember, VPNNetwork
 from corridor.host import MAX_PEERS, WireGuard
 
@@ -274,7 +272,7 @@ class VPNServer(VPNMember):
             frappe.throw(_("Only the hub reports handshakes, its wake file and its Desk entrance"))
         if handshakes is not None and not self.is_handshakes(handshakes):
             frappe.throw(_("Expected the hub's latest handshake per peer key, in Unix seconds"))
-        if entrance is not None and not self.is_entrance(entrance):
+        if entrance is not None and not DeskEntrance.is_report(entrance):
             frappe.throw(
                 _("Expected the Desk entrance: HTTPS, name, expiry date, CA certificate and last error")
             )
@@ -282,48 +280,8 @@ class VPNServer(VPNMember):
         if handshakes:
             network.record_handshakes(handshakes)
         if entrance is not None:
-            network.record_desk_entrance(entrance)
+            DeskEntrance(network).record(entrance)
         return {"accepted": True}
-
-    @staticmethod
-    def is_entrance(entrance: dict) -> bool:
-        if set(entrance) != {"https", "name", "expires", "ca_certificate", "ca_fingerprint", "error"}:
-            return False
-        name, expires, error = entrance["name"], entrance["expires"], entrance["error"]
-        if not isinstance(entrance["https"], bool) or not VPNServer.is_ca(
-            entrance["ca_certificate"], entrance["ca_fingerprint"]
-        ):
-            return False
-        try:
-            if name is not None and WireGuard.parse_hostname(name) != name:
-                return False
-            if expires is not None and not (
-                isinstance(expires, str)
-                and re.fullmatch(r"\d{4}-\d{2}-\d{2}", expires)
-                and date.fromisoformat(expires)
-            ):
-                return False
-        except (TypeError, ValueError):
-            return False
-        return error is None or isinstance(error, str)
-
-    @staticmethod
-    def is_ca(certificate: str | None, fingerprint: str | None) -> bool:
-        """One PEM certificate and its SHA-256 fingerprint, or neither. Engineers check this fingerprint."""
-        if certificate is None or fingerprint is None:
-            return certificate is fingerprint
-        if not isinstance(certificate, str) or not isinstance(fingerprint, str) or len(certificate) > 4096:
-            return False
-        body = re.fullmatch(
-            r"-----BEGIN CERTIFICATE-----\n([A-Za-z0-9+/=\n]+)-----END CERTIFICATE-----\n", certificate
-        )
-        if not body:
-            return False
-        try:
-            der = base64.b64decode(body[1], validate=False)
-        except ValueError:
-            return False
-        return hashlib.sha256(der).hexdigest() == fingerprint
 
     @staticmethod
     def is_handshakes(handshakes: dict) -> bool:

@@ -1,7 +1,6 @@
 import time
 from datetime import UTC, datetime
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import frappe
 from frappe import _
@@ -10,32 +9,17 @@ from frappe.utils import (
     add_to_date,
     cint,
     convert_utc_to_system_timezone,
-    cstr,
-    date_diff,
-    formatdate,
     get_datetime,
-    get_url,
-    getdate,
     now_datetime,
-    strip_html_tags,
 )
 
 from corridor.corridor.checklist import SetupChecklist
+from corridor.corridor.desk_entrance import REPORTED_FIELDS, DeskEntrance
 from corridor.corridor.invitations import APP, Invitations
 from corridor.corridor.membership import MEMBER_OWNERS, MEMBER_ROLES, Membership
 from corridor.corridor.request_check import RequestCheck
 from corridor.corridor.telemetry import Telemetry
 from corridor.host import MAX_PEERS, WireGuard
-
-# The hub's reports set these. Saving the form keeps their stored values.
-DESK_ENTRANCE_FIELDS = (
-    "desk_https",
-    "desk_served_name",
-    "desk_certificate_expires",
-    "desk_certificate_error",
-    "desk_ca_certificate",
-    "desk_ca_fingerprint",
-)
 
 
 class VPNNetwork(Document):
@@ -88,7 +72,7 @@ class VPNNetwork(Document):
         # Not get_singles_dict(cast=True): it casts an empty Date to 0001-01-01.
         locked = self.load_locked()
         before = self.get_doc_before_save() or frappe._dict()
-        for field in ("revision", "hub_digest", "retired_addresses", *DESK_ENTRANCE_FIELDS):
+        for field in ("revision", "hub_digest", "retired_addresses", *REPORTED_FIELDS):
             self.set(field, locked.get(field))
         if self.subnet:
             self.subnet = str(self.parse_or_throw(WireGuard.parse_subnet, self.subnet))
@@ -102,7 +86,7 @@ class VPNNetwork(Document):
         if 0 < cint(self.stale_minutes) < 2:
             frappe.throw(_("Stale After must be at least 2 minutes, as spokes report about once a minute"))
         self.validate_hub(before.hub)
-        self.validate_desk_entrance(before)
+        DeskEntrance(self).validate(before)
         if self.telemetry and self.telemetry != before.telemetry:
             Telemetry(self).credential()
         if any(
@@ -138,23 +122,6 @@ class VPNNetwork(Document):
         )
         if not hub or not hub.enabled or not hub.public_key or not self.is_eligible(hub.user, "VPN Server"):
             frappe.throw(_("The hub must be an enabled server with a key, whose user has the VPN Host role"))
-
-    def validate_desk_entrance(self, before: Document):
-        if self.desk_hostname:
-            self.desk_hostname = self.parse_or_throw(WireGuard.parse_hostname, self.desk_hostname)
-            if self.desk_hostname in (frappe.local.site, urlsplit(get_url()).hostname):
-                frappe.throw(_("Desk Hostname must differ from this site's own address"))
-        self.desk_hostname = self.desk_hostname or None
-        if self.desk_hostname == before.desk_hostname and cint(self.https_entrance) == cint(
-            before.https_entrance
-        ):
-            return
-        if not self.desk_hostname and not self.https_entrance:
-            return
-        if not self.hub:
-            frappe.throw(_("Set the hub before the Desk entrance"))
-        if frappe.db.get_value("VPN Server", self.hub, "agent_outdated", for_update=True):
-            frappe.throw(_("Upgrade the hub's agent first: older agents refuse these settings"))
 
     def advance_revision(self) -> int:
         self.db_set({"revision": cint(self.revision) + 1, "hub_digest": None}, update_modified=False)
@@ -230,51 +197,6 @@ class VPNNetwork(Document):
     def is_eligible(user: str, doctype: str) -> bool:
         enabled = frappe.db.get_value("User", user, "enabled")
         return bool(enabled) and MEMBER_ROLES[doctype] in frappe.get_roles(user)
-
-    def get_desk_url(self) -> str | None:
-        """Desk through the hub's VPN entrance: HTTPS once the hub reports that it serves it for the current
-        Desk Hostname. A changed name waits for the hub's next report."""
-        address = frappe.db.get_value("VPN Server", self.hub, "address") if self.hub else None
-        if self.is_https_served:
-            return f"https://{self.desk_hostname or address}"
-        return f"http://{address}" if address else None
-
-    @property
-    def is_https_served(self) -> bool:
-        return bool(
-            self.https_entrance
-            and self.desk_https
-            and (self.desk_served_name or None) == (self.desk_hostname or None)
-            and self.desk_certificate_expires
-            and getdate(self.desk_certificate_expires) >= getdate()
-        )
-
-    def get_desk_certificate_problem(self) -> str | None:
-        if self.desk_certificate_error:
-            return _("The hub cannot serve Desk over HTTPS: {0}").format(self.desk_certificate_error)
-        if self.is_https_served and date_diff(self.desk_certificate_expires, getdate()) < 14:
-            return _("The hub's Desk certificate expires on {0}. Check corridor-entrance on the hub.").format(
-                formatdate(self.desk_certificate_expires)
-            )
-        return None
-
-    def record_desk_entrance(self, entrance: dict):
-        """Store what the hub's entrance serves. The hub reports every minute, so only changes are written."""
-        values = {
-            "desk_https": int(entrance["https"]),
-            "desk_served_name": entrance["name"],
-            "desk_certificate_expires": entrance["expires"],
-            "desk_certificate_error": strip_html_tags(entrance["error"] or "")[:500] or None,
-            "desk_ca_certificate": entrance["ca_certificate"],
-            "desk_ca_fingerprint": entrance["ca_fingerprint"],
-        }
-        changed = {
-            field: value
-            for field, value in values.items()
-            if (cstr(self.get(field)) or None) != (cstr(value) or None)
-        }
-        if changed:
-            self.db_set(changed, update_modified=False)
 
     def allocate_address(self) -> str:
         """Reserve capacity for disabled members too, so enabling one cannot overflow the hub."""

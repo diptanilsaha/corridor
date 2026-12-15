@@ -12,6 +12,7 @@ from werkzeug.exceptions import abort
 from werkzeug.utils import redirect
 
 from corridor.corridor.checklist import ENTRANCE_SEEN
+from corridor.corridor.desk_entrance import DeskEntrance
 from corridor.host import WireGuard
 
 if TYPE_CHECKING:
@@ -119,7 +120,7 @@ class RequestCheck:
             user
             and self.is_vpn_required(user)
             and not self.is_request_over_vpn
-            and self.network.get_desk_url()
+            and DeskEntrance(self.network).get_url()
         )
         if desk_url:
             frappe.local.response["type"] = "redirect"
@@ -139,7 +140,7 @@ class RequestCheck:
         user = frappe.session.user
         if not self.is_vpn_required(user) or self.is_request_over_vpn:
             return path
-        desk_url = self.network.get_desk_url()
+        desk_url = DeskEntrance(self.network).get_url()
         if not desk_url or not (connected or self.is_connected(user)):
             return None
         key = frappe.generate_hash()

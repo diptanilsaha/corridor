@@ -3,6 +3,8 @@ from typing import TYPE_CHECKING
 import frappe
 from frappe import _
 
+from corridor.corridor.desk_entrance import DeskEntrance
+
 if TYPE_CHECKING:
     from corridor.corridor.doctype.vpn_network.vpn_network import VPNNetwork
 
@@ -24,7 +26,7 @@ class SetupChecklist:
         self.hub = hub or frappe._dict()
 
     def get_steps(self) -> list[dict]:
-        network, hub = self.network, self.hub
+        network, hub, entrance = self.network, self.hub, DeskEntrance(self.network)
         return [
             self.step("subnet", _("Choose the subnet"), bool(network.subnet)),
             self.step("hub", _("Enroll the hub"), bool(network.hub), **self.get_hub_candidate()),
@@ -40,8 +42,8 @@ class SetupChecklist:
                 "entrance",
                 _("Sign in over the VPN"),
                 bool(frappe.cache.get_value(ENTRANCE_SEEN)),
-                url=network.get_desk_url(),
-                certificate_problem=network.get_desk_certificate_problem(),
+                url=entrance.get_url(),
+                certificate_problem=entrance.certificate_problem,
             ),
             self.step("vpn_only", _("Turn on VPN-Only Desk"), bool(network.vpn_only_desk)),
             self.step("guests", _("Deny guest requests"), network.guest_requests == "Deny"),

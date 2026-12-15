@@ -21,10 +21,12 @@ Engineer devices --WireGuard--> Hub --WireGuard--> Servers (Central, Atlas, Carg
 | `corridor/corridor/doctype/vpn_access` | One engineer's access to one server, optionally on some ports |
 | `corridor/corridor/membership.py` | Active members, and the configuration each host applies |
 | `corridor/corridor/request_check.py` | Who reaches the site: guests only sign-in, VPN-only staff only over the VPN |
+| `corridor/corridor/desk_entrance.py` | The hub's HTTPS entrance to Desk: hostname, hub reports, the Desk URL and certificate problems |
 | `corridor/corridor/checklist.py` | The setup checklist on VPN Network |
 | `corridor/corridor/invitations.py` | Pending engineer invitations and the state of their emails |
 | `corridor/corridor/telemetry.py` | Optional VPN health counts for Datum |
-| `corridor/host.py` | The host agent: `enroll`, `update`, `upgrade`. Standard library only |
+| `corridor/www/` | The `/use-vpn` page and the hub's public CA certificate |
+| `corridor/host.py` | The host agent: `enroll`, `update`, `upgrade`, `units`, `entrance`. Standard library only |
 | `deploy/` | The [host guide](deploy/README.md) |
 
 ## Roles
