@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import tempfile
 import time
 from pathlib import Path
@@ -128,10 +129,14 @@ class VPNTestCase(VPNRequests, IntegrationTestCase):
                 "access_control": 0,
                 "vpn_only_desk": 0,
                 "onboarding_minutes": 30,
+                "https_entrance": 0,
                 "desk_hostname": None,
-                "desk_certificate_name": None,
+                "desk_https": 0,
+                "desk_served_name": None,
                 "desk_certificate_expires": None,
                 "desk_certificate_error": None,
+                "desk_ca_certificate": None,
+                "desk_ca_fingerprint": None,
             },
         )
         for email, role in ROLES.items():
@@ -324,56 +329,87 @@ class TestVPNNetwork(VPNTestCase):
         self.assertEqual(candidate["server"], self.hub.name)
         self.assertEqual(candidate["endpoints"], ["203.0.113.10:51820", "[2001:db8::10]:51820"])
 
-    def test_desk_moves_to_https_once_the_hub_serves_a_certificate_for_its_hostname(self):
+    def test_desk_moves_to_https_once_the_hub_serves_it_with_its_ca(self):
         def network():
             return frappe.get_doc("VPN Network")
 
-        def entrance(name="desk.example.test", days=60, error=None):
-            self.report_hub(entrance={"name": name, "expires": add_days(today(), days), "error": error})
+        der = b"corridor test ca"
+        ca = f"-----BEGIN CERTIFICATE-----\n{base64.b64encode(der).decode()}\n-----END CERTIFICATE-----\n"
+        fingerprint = hashlib.sha256(der).hexdigest()
+
+        def entrance(https=True, name=None, days=60, error=None):
+            expires = add_days(today(), days)
+            served = {"https": https, "name": name, "expires": expires, "error": error}
+            self.report_hub(entrance={**served, "ca_certificate": ca, "ca_fingerprint": fingerprint})
 
         with patch.dict(frappe.conf, {"host_name": "https://vpn.example.test"}):
             for name in ("desk", "100.100.0.1", "desk_1.example.test", "vpn.example.test"):
                 with self.subTest(name=name), self.assertRaises(frappe.ValidationError):
                     self.save_network(desk_hostname=name)
         frappe.db.set_value("VPN Server", self.hub.name, "agent_outdated", 1)
-        with self.assertRaises(frappe.ValidationError):  # older agents refuse the field
-            self.save_network(desk_hostname="desk.example.test")
+        for setting in ({"desk_hostname": "desk.example.test"}, {"https_entrance": 1}):
+            with self.subTest(setting=setting), self.assertRaises(frappe.ValidationError):
+                self.save_network(**setting)  # older agents refuse the fields
         frappe.db.set_value("VPN Server", self.hub.name, "agent_outdated", 0)
 
-        revision = self.revision()
-        self.save_network(desk_hostname="Desk.Example.test.")
-        self.assertEqual(self.revision(), revision + 1)
-        self.assertEqual(self.hub_configuration()["desk_hostname"], "desk.example.test")
-        atlas = self.server(SPOKE, key(2), label="atlas")
-        self.assertNotIn("desk_hostname", self.call(SPOKE, "VPN Server", atlas.name, "get_configuration"))
+        # The hub makes its CA before HTTPS is on, so engineers can trust it first.
+        entrance(https=False)
+        device = self.device()
+        loaded = self.act(ENGINEER, lambda: frappe.get_doc("VPN Device", device.name))
+        loaded.run_method("onload")
+        self.assertEqual(loaded.get_onload().get("ca"), {"certificate": ca, "fingerprint": fingerprint})
         self.assertEqual(network().get_desk_url(), f"http://{self.hub.address}")
 
+        revision = self.revision()
+        self.save_network(https_entrance=1)
+        self.assertEqual(self.revision(), revision + 1)
+        self.assertIs(self.hub_configuration()["https_entrance"], True)
+        self.assertNotIn("desk_hostname", self.hub_configuration())
+        atlas = self.server(SPOKE, key(2), label="atlas")
+        self.assertNotIn("https_entrance", self.call(SPOKE, "VPN Server", atlas.name, "get_configuration"))
+        self.assertEqual(network().get_desk_url(), f"http://{self.hub.address}")  # until the hub serves it
         entrance()
         self.assertEqual(self.hub_status(), "Current")
-        self.assertEqual(network().get_desk_url(), "https://desk.example.test")
+        self.assertEqual(network().get_desk_url(), f"https://{self.hub.address}")
         self.assertIsNone(network().get_desk_certificate_problem())
-        entrance(days=10)
-        self.assertIn("expires", network().get_desk_certificate_problem())
-        entrance(error="DNS <b>problem</b>")
-        self.assertIn("DNS problem", network().get_desk_certificate_problem())
-        entrance(days=-1)
-        self.assertEqual(network().get_desk_url(), f"http://{self.hub.address}")
 
-        # The form cannot set what the hub reports, and a new name waits for its own certificate.
+        # A new name waits for the hub to serve it, even while the hub still reports the old entrance.
+        self.save_network(desk_hostname="Desk.Example.test.")
+        self.assertEqual(self.hub_configuration()["desk_hostname"], "desk.example.test")
         entrance()
-        self.save_network(desk_certificate_name="forged.example.test", desk_certificate_error="forged")
-        self.assertEqual(network().desk_certificate_name, "desk.example.test")
-        self.assertFalse(network().desk_certificate_error)
-        self.save_network(desk_hostname="other.example.test")
+        self.assertEqual(network().get_desk_url(), f"http://{self.hub.address}")
+        entrance(name="desk.example.test")
+        self.assertEqual(network().get_desk_url(), "https://desk.example.test")
+
+        entrance(name="desk.example.test", days=10)
+        self.assertIn("expires", network().get_desk_certificate_problem())
+        entrance(https=False, name="desk.example.test", error="req: <b>cannot</b> write")
+        self.assertIn("cannot write", network().get_desk_certificate_problem())
+        self.assertEqual(network().get_desk_url(), f"http://{self.hub.address}")
+        entrance(name="desk.example.test", days=-1)
+        self.assertEqual(network().get_desk_url(), f"http://{self.hub.address}")
+        entrance(name="desk.example.test")
+        self.save_network(https_entrance=0)
         self.assertEqual(network().get_desk_url(), f"http://{self.hub.address}")
 
+        # The form cannot set what the hub reports.
+        self.save_network(desk_served_name="forged.example.test", desk_ca_fingerprint="forged")
+        self.assertEqual(network().desk_served_name, "desk.example.test")
+        self.assertEqual(network().desk_ca_fingerprint, fingerprint)
+
+        valid = {"https": True, "name": None, "expires": None, "error": None}
+        valid.update(ca_certificate=ca, ca_fingerprint=fingerprint)
         for actor, name, value in (
-            (SPOKE, atlas.name, {"name": None, "expires": None, "error": None}),
-            (HUB, self.hub.name, {"name": "100.100.0.1", "expires": None, "error": None}),
-            (HUB, self.hub.name, {"name": "Desk.example.test", "expires": None, "error": None}),
-            (HUB, self.hub.name, {"name": None, "expires": "20270101", "error": None}),
-            (HUB, self.hub.name, {"name": None, "expires": None, "error": 1}),
-            (HUB, self.hub.name, {"name": None, "expires": None}),
+            (SPOKE, atlas.name, valid),
+            (HUB, self.hub.name, {**valid, "name": "100.100.0.1"}),
+            (HUB, self.hub.name, {**valid, "name": "Desk.example.test"}),
+            (HUB, self.hub.name, {**valid, "expires": "20270101"}),
+            (HUB, self.hub.name, {**valid, "error": 1}),
+            (HUB, self.hub.name, {**valid, "https": 1}),
+            (HUB, self.hub.name, {**valid, "ca_fingerprint": "0" * 64}),
+            (HUB, self.hub.name, {**valid, "ca_certificate": None}),
+            (HUB, self.hub.name, {**valid, "ca_certificate": ca.replace("-----\n", "-----\n<b>", 1)}),
+            (HUB, self.hub.name, {field: value for field, value in valid.items() if field != "error"}),
         ):
             with self.subTest(actor=actor, entrance=value), self.assertRaises(frappe.ValidationError):
                 self.call(

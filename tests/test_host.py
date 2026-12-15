@@ -302,8 +302,13 @@ class UpdateTests(unittest.TestCase):
                 self.reported, self.applied = reported, applied
 
     def test_the_hub_asks_for_its_entrance_and_reports_it(self):
-        served = {"https": True, "expires": "2027-03-01", "ca_certificate": "PEM", "ca_fingerprint": "ab"}
-        served["error"] = None
+        served = {
+            "https": True,
+            "name": "desk.example.test",
+            "expires": "2027-03-01",
+            "ca_certificate": "PEM",
+        }
+        served.update(ca_fingerprint="ab", error=None)
         (self.state / "entrance.json").write_text(json.dumps(served))
         snapshot = dict(SNAPSHOT, desk_hostname="desk.example.test", https_entrance=True)
         self.update(snapshot=snapshot)
@@ -863,6 +868,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual((state / "ca.key").stat().st_mode & 0o777, 0o600)
 
         named = self.serve("desk.example.test", https=True)
+        self.assertEqual(named["name"], "desk.example.test")
         self.assertNotEqual(named["ca_fingerprint"], served["ca_fingerprint"])  # the constraint names it
         self.assertIn("DNS:desk.example.test", self.certificate("ca.crt"))
         # GnuTLS checks a subject CN against the DNS constraint, so the names are in a critical SAN alone.

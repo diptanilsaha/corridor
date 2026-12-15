@@ -20,10 +20,14 @@
     "guest_requests",
     "telemetry",
     "desk_section",
+    "https_entrance",
     "desk_hostname",
-    "desk_certificate_name",
+    "desk_ca_fingerprint",
     "desk_certificate_expires",
     "desk_certificate_error",
+    "desk_https",
+    "desk_served_name",
+    "desk_ca_certificate",
     "revision",
     "hub_digest",
     "retired_addresses"
@@ -124,17 +128,24 @@
       "fieldtype": "Section Break"
     },
     {
+      "fieldname": "https_entrance",
+      "label": "HTTPS Entrance",
+      "fieldtype": "Check",
+      "description": "Serves Desk over HTTPS with a certificate from the hub's own CA. Turn it on once engineers trust the CA on their devices: devices without it see a certificate error. See HTTPS entrance in the host guide."
+    },
+    {
       "fieldname": "desk_hostname",
       "label": "Desk Hostname",
       "fieldtype": "Data",
-      "description": "A public DNS name for the hub's VPN address, such as desk.example.com. The hub gets its certificate and serves Desk over HTTPS. Empty: Desk is at http://<hub VPN address>. See HTTPS entrance in the host guide."
+      "description": "Optional. A public DNS name for the hub's VPN address, such as desk.example.com. Empty: Desk is at the hub's VPN address. Changing it makes a new CA, which every device must trust again."
     },
     {
-      "fieldname": "desk_certificate_name",
-      "label": "Certificate For",
+      "fieldname": "desk_ca_fingerprint",
+      "label": "CA Fingerprint (SHA-256)",
       "fieldtype": "Data",
       "read_only": 1,
-      "depends_on": "eval:doc.desk_certificate_name"
+      "depends_on": "eval:doc.desk_ca_fingerprint",
+      "description": "Engineers download the CA certificate from their VPN Device form and check this fingerprint before they trust it."
     },
     {
       "fieldname": "desk_certificate_expires",
@@ -149,6 +160,27 @@
       "fieldtype": "Small Text",
       "read_only": 1,
       "depends_on": "eval:doc.desk_certificate_error"
+    },
+    {
+      "fieldname": "desk_https",
+      "label": "Hub Serves HTTPS",
+      "fieldtype": "Check",
+      "read_only": 1,
+      "hidden": 1
+    },
+    {
+      "fieldname": "desk_served_name",
+      "label": "Hub Serves Hostname",
+      "fieldtype": "Data",
+      "read_only": 1,
+      "hidden": 1
+    },
+    {
+      "fieldname": "desk_ca_certificate",
+      "label": "CA Certificate",
+      "fieldtype": "Long Text",
+      "read_only": 1,
+      "hidden": 1
     },
     {
       "fieldname": "revision",

@@ -103,8 +103,11 @@ class Membership:
             "peers": peers,
             "access": self.get_access() if is_hub else None,
         }
-        if is_hub and network.desk_hostname:  # only then, as older agents refuse unknown fields
+        # Only when set, as older agents refuse unknown fields.
+        if is_hub and network.desk_hostname:
             snapshot["desk_hostname"] = network.desk_hostname
+        if is_hub and network.https_entrance:
+            snapshot["https_entrance"] = True
         return snapshot
 
     def get_access(self) -> dict:

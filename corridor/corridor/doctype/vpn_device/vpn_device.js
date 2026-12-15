@@ -23,6 +23,7 @@ class VPNDeviceForm {
 			"orange"
 		);
 		if (!frm.is_new()) frm.add_custom_button(__("New Configuration"), () => this.new_configuration());
+		if (frm.doc.__onload?.ca) frm.add_custom_button(__("Download CA Certificate"), () => this.download_ca());
 	}
 
 	async before_save() {
@@ -87,7 +88,25 @@ class VPNDeviceForm {
 		frappe.show_alert({ message: __("Import {0} into the WireGuard app.", [link.download]), indicator: "green" });
 	}
 
-	// WebCrypto needs HTTPS and a current browser; the VPN entrance is plain HTTP, so it uses tweetnacl.
+	download_ca() {
+		const { certificate, fingerprint } = this.frm.doc.__onload.ca;
+		const link = document.createElement("a");
+		link.href = URL.createObjectURL(new Blob([certificate], { type: "application/x-x509-ca-cert" }));
+		link.download = "corridor-desk-ca.crt";
+		link.click();
+		setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+		// Devices show the fingerprint as upper-case byte pairs.
+		const pairs = fingerprint.toUpperCase().match(/../g).join(":");
+		frappe.msgprint({
+			title: __("Trust the CA on this device"),
+			message: __("Trust {0} on this device for the HTTPS Desk entrance. Check that its SHA-256 fingerprint is {1}. See HTTPS entrance in the host guide for each platform.", [
+				link.download,
+				`<code>${pairs}</code>`,
+			]),
+		});
+	}
+
+	// WebCrypto needs a secure context: the HTTPS entrance. Over the plain HTTP entrance it uses tweetnacl.
 	static async generate_keys() {
 		try {
 			const pair = await crypto.subtle.generateKey({ name: "X25519" }, true, ["deriveBits"]);

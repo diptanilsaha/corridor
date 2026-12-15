@@ -1046,8 +1046,9 @@ class Entrance:
             fcntl.flock(lock, fcntl.LOCK_EX)
             wanted = self.read(self.state / "desk.json")
             name = wanted.get("name") and WireGuard.parse_hostname(wanted["name"])
-            served = {"https": False, "expires": None, "ca_certificate": None, "ca_fingerprint": None}
-            served["error"] = None
+            # `name` tells the app which Desk Hostname this serves, so it never links to one still pending.
+            served = {"https": False, "name": name, "expires": None, "ca_certificate": None}
+            served.update(ca_fingerprint=None, error=None)
             try:
                 self.stage = "certificate"
                 served.update(self.keep_certificates(name))
@@ -1158,7 +1159,7 @@ class Entrance:
     def get_served(state: Path) -> dict | None:
         """What the entrance last served, for the hub's report. None before its first run."""
         record = Entrance.read(state / "entrance.json")
-        fields = ("https", "expires", "ca_certificate", "ca_fingerprint", "error")
+        fields = ("https", "name", "expires", "ca_certificate", "ca_fingerprint", "error")
         return {field: record.get(field) for field in fields} if record else None
 
     @staticmethod

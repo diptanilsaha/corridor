@@ -1,3 +1,5 @@
+import base64
+import hashlib
 import ipaddress
 import re
 import shlex
@@ -273,19 +275,25 @@ class VPNServer(VPNMember):
         if handshakes is not None and not self.is_handshakes(handshakes):
             frappe.throw(_("Expected the hub's latest handshake per peer key, in Unix seconds"))
         if entrance is not None and not self.is_entrance(entrance):
-            frappe.throw(_("Expected the Desk entrance: certificate name, expiry date and last error"))
+            frappe.throw(
+                _("Expected the Desk entrance: HTTPS, name, expiry date, CA certificate and last error")
+            )
         self.record_report(network, revision, digest if success else None, agent, hub_ping, wake)
         if handshakes:
             network.record_handshakes(handshakes)
         if entrance is not None:
-            network.record_desk_certificate(entrance)
+            network.record_desk_entrance(entrance)
         return {"accepted": True}
 
     @staticmethod
     def is_entrance(entrance: dict) -> bool:
-        if set(entrance) != {"name", "expires", "error"}:
+        if set(entrance) != {"https", "name", "expires", "ca_certificate", "ca_fingerprint", "error"}:
             return False
         name, expires, error = entrance["name"], entrance["expires"], entrance["error"]
+        if not isinstance(entrance["https"], bool) or not VPNServer.is_ca(
+            entrance["ca_certificate"], entrance["ca_fingerprint"]
+        ):
+            return False
         try:
             if name is not None and WireGuard.parse_hostname(name) != name:
                 return False
@@ -298,6 +306,24 @@ class VPNServer(VPNMember):
         except (TypeError, ValueError):
             return False
         return error is None or isinstance(error, str)
+
+    @staticmethod
+    def is_ca(certificate: str | None, fingerprint: str | None) -> bool:
+        """One PEM certificate and its SHA-256 fingerprint, or neither. Engineers check this fingerprint."""
+        if certificate is None or fingerprint is None:
+            return certificate is fingerprint
+        if not isinstance(certificate, str) or not isinstance(fingerprint, str) or len(certificate) > 4096:
+            return False
+        body = re.fullmatch(
+            r"-----BEGIN CERTIFICATE-----\n([A-Za-z0-9+/=\n]+)-----END CERTIFICATE-----\n", certificate
+        )
+        if not body:
+            return False
+        try:
+            der = base64.b64decode(body[1], validate=False)
+        except ValueError:
+            return False
+        return hashlib.sha256(der).hexdigest() == fingerprint
 
     @staticmethod
     def is_handshakes(handshakes: dict) -> bool:

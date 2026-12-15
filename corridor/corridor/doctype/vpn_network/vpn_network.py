@@ -28,7 +28,14 @@ from corridor.corridor.telemetry import Telemetry
 from corridor.host import MAX_PEERS, WireGuard
 
 # The hub's reports set these. Saving the form keeps their stored values.
-DESK_CERTIFICATE_FIELDS = ("desk_certificate_name", "desk_certificate_expires", "desk_certificate_error")
+DESK_ENTRANCE_FIELDS = (
+    "desk_https",
+    "desk_served_name",
+    "desk_certificate_expires",
+    "desk_certificate_error",
+    "desk_ca_certificate",
+    "desk_ca_fingerprint",
+)
 
 
 class VPNNetwork(Document):
@@ -44,14 +51,18 @@ class VPNNetwork(Document):
         from frappe.types import DF
 
         access_control: DF.Check
+        desk_ca_certificate: DF.LongText | None
+        desk_ca_fingerprint: DF.Data | None
         desk_certificate_error: DF.SmallText | None
         desk_certificate_expires: DF.Date | None
-        desk_certificate_name: DF.Data | None
         desk_hostname: DF.Data | None
+        desk_https: DF.Check
+        desk_served_name: DF.Data | None
         guest_requests: DF.Literal["Log", "Deny"]
         hub: DF.Link | None
         hub_digest: DF.Data | None
         hub_endpoint: DF.Data | None
+        https_entrance: DF.Check
         onboarding_minutes: DF.Int
         retired_addresses: DF.JSON | None
         revision: DF.Int
@@ -76,7 +87,7 @@ class VPNNetwork(Document):
         # System fields come from the locked row: members bump the revision without touching `modified`.
         locked = frappe.db.get_singles_dict(self.doctype, for_update=True, cast=True)
         before = self.get_doc_before_save() or frappe._dict()
-        for field in ("revision", "hub_digest", "retired_addresses", *DESK_CERTIFICATE_FIELDS):
+        for field in ("revision", "hub_digest", "retired_addresses", *DESK_ENTRANCE_FIELDS):
             self.set(field, locked.get(field))
         if self.subnet:
             self.subnet = str(self.parse_or_throw(WireGuard.parse_subnet, self.subnet))
@@ -90,12 +101,19 @@ class VPNNetwork(Document):
         if 0 < cint(self.stale_minutes) < 2:
             frappe.throw(_("Stale After must be at least 2 minutes, as spokes report about once a minute"))
         self.validate_hub(before.hub)
-        self.validate_desk_hostname(before.desk_hostname)
+        self.validate_desk_entrance(before)
         if self.telemetry and self.telemetry != before.telemetry:
             Telemetry(self).credential()
         if any(
             self.get(field) != before.get(field)
-            for field in ("subnet", "hub", "hub_endpoint", "access_control", "desk_hostname")
+            for field in (
+                "subnet",
+                "hub",
+                "hub_endpoint",
+                "access_control",
+                "desk_hostname",
+                "https_entrance",
+            )
         ):
             self.revision = cint(self.revision) + 1
             self.hub_digest = None
@@ -120,19 +138,22 @@ class VPNNetwork(Document):
         if not hub or not hub.enabled or not hub.public_key or not self.is_eligible(hub.user, "VPN Server"):
             frappe.throw(_("The hub must be an enabled server with a key, whose user has the VPN Host role"))
 
-    def validate_desk_hostname(self, previous: str | None):
-        if not self.desk_hostname:
-            self.desk_hostname = None
+    def validate_desk_entrance(self, before: Document):
+        if self.desk_hostname:
+            self.desk_hostname = self.parse_or_throw(WireGuard.parse_hostname, self.desk_hostname)
+            if self.desk_hostname in (frappe.local.site, urlsplit(get_url()).hostname):
+                frappe.throw(_("Desk Hostname must differ from this site's own address"))
+        self.desk_hostname = self.desk_hostname or None
+        if self.desk_hostname == before.desk_hostname and cint(self.https_entrance) == cint(
+            before.https_entrance
+        ):
             return
-        self.desk_hostname = self.parse_or_throw(WireGuard.parse_hostname, self.desk_hostname)
-        if self.desk_hostname in (frappe.local.site, urlsplit(get_url()).hostname):
-            frappe.throw(_("Desk Hostname must differ from this site's own address"))
-        if self.desk_hostname == previous:
+        if not self.desk_hostname and not self.https_entrance:
             return
         if not self.hub:
-            frappe.throw(_("Set the hub before Desk Hostname"))
+            frappe.throw(_("Set the hub before the Desk entrance"))
         if frappe.db.get_value("VPN Server", self.hub, "agent_outdated", for_update=True):
-            frappe.throw(_("Upgrade the hub's agent first: older agents refuse Desk Hostname"))
+            frappe.throw(_("Upgrade the hub's agent first: older agents refuse these settings"))
 
     def advance_revision(self) -> int:
         self.db_set({"revision": cint(self.revision) + 1, "hub_digest": None}, update_modified=False)
@@ -210,43 +231,46 @@ class VPNNetwork(Document):
         return bool(enabled) and MEMBER_ROLES[doctype] in frappe.get_roles(user)
 
     def get_desk_url(self) -> str | None:
-        """Desk through the hub's VPN entrance: HTTPS once the hub serves a certificate for Desk Hostname."""
-        if self.has_desk_certificate:
-            return f"https://{self.desk_hostname}"
+        """Desk through the hub's VPN entrance: HTTPS once the hub reports that it serves it for the current
+        Desk Hostname. A changed name waits for the hub's next report."""
         address = frappe.db.get_value("VPN Server", self.hub, "address") if self.hub else None
+        if self.is_https_served:
+            return f"https://{self.desk_hostname or address}"
         return f"http://{address}" if address else None
 
     @property
-    def has_desk_certificate(self) -> bool:
+    def is_https_served(self) -> bool:
         return bool(
-            self.desk_hostname
-            and self.desk_certificate_name == self.desk_hostname
+            self.https_entrance
+            and self.desk_https
+            and (self.desk_served_name or None) == (self.desk_hostname or None)
             and self.desk_certificate_expires
             and getdate(self.desk_certificate_expires) >= getdate()
         )
 
     def get_desk_certificate_problem(self) -> str | None:
-        if not self.desk_hostname:
-            return None
         if self.desk_certificate_error:
-            return _("The hub could not get a certificate for {0}: {1}").format(
-                self.desk_hostname, self.desk_certificate_error
-            )
-        if self.has_desk_certificate and date_diff(self.desk_certificate_expires, getdate()) < 14:
-            return _("The certificate for {0} expires on {1}. Check certbot renewal on the hub.").format(
-                self.desk_hostname, formatdate(self.desk_certificate_expires)
+            return _("The hub cannot serve Desk over HTTPS: {0}").format(self.desk_certificate_error)
+        if self.is_https_served and date_diff(self.desk_certificate_expires, getdate()) < 14:
+            return _("The hub's Desk certificate expires on {0}. Check corridor-entrance on the hub.").format(
+                formatdate(self.desk_certificate_expires)
             )
         return None
 
-    def record_desk_certificate(self, entrance: dict):
+    def record_desk_entrance(self, entrance: dict):
         """Store what the hub's entrance serves. The hub reports every minute, so only changes are written."""
         values = {
-            "desk_certificate_name": entrance["name"],
+            "desk_https": int(entrance["https"]),
+            "desk_served_name": entrance["name"],
             "desk_certificate_expires": entrance["expires"],
             "desk_certificate_error": strip_html_tags(entrance["error"] or "")[:500] or None,
+            "desk_ca_certificate": entrance["ca_certificate"],
+            "desk_ca_fingerprint": entrance["ca_fingerprint"],
         }
         changed = {
-            field: value for field, value in values.items() if (cstr(self.get(field)) or None) != value
+            field: value
+            for field, value in values.items()
+            if (cstr(self.get(field)) or None) != (cstr(value) or None)
         }
         if changed:
             self.db_set(changed, update_modified=False)

@@ -29,7 +29,7 @@ Browsers treat `http://<hub VPN address>` as insecure, so they hide WebCrypto an
 `corridor-entrance.service` makes the CA in `/var/lib/corridor/ca/` on the hub's first run. The CA carries a name constraint: devices accept it only for the VPN subnet and **Desk Hostname**, never for other sites. The hub renews its 90-day certificate when under 30 days remain.
 
 1. Optional: in public DNS, add `desk.<domain> A <hub VPN address>`, and set **Desk Hostname** on VPN Network. The name works only through the tunnel. Changing it makes a new CA, which every device must trust again.
-2. Each engineer downloads the CA certificate from VPN Network, checks its SHA-256 fingerprint, and trusts it:
+2. Each engineer clicks **Download CA Certificate** on their VPN Device form and trusts the file. The form shows its SHA-256 fingerprint: check that the device shows the same one.
    - macOS: open the file in Keychain Access, then set **Trust** to **Always Trust**.
    - Windows: open the file, then **Install Certificate** into **Trusted Root Certification Authorities**.
    - iOS: open the file, install the profile in Settings, then turn it on under **General > About > Certificate Trust Settings**.
