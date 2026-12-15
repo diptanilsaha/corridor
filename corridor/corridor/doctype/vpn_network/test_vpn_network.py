@@ -342,6 +342,7 @@ class TestVPNNetwork(VPNTestCase):
             served = {"https": https, "name": name, "expires": expires, "error": error}
             self.report_hub(entrance={**served, "ca_certificate": ca, "ca_fingerprint": fingerprint})
 
+        self.assertIsNone(network().desk_certificate_expires)  # saves keep it empty until the hub reports
         with patch.dict(frappe.conf, {"host_name": "https://vpn.example.test"}):
             for name in ("desk", "100.100.0.1", "desk_1.example.test", "vpn.example.test"):
                 with self.subTest(name=name), self.assertRaises(frappe.ValidationError):

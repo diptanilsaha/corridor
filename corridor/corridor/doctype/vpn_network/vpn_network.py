@@ -85,7 +85,8 @@ class VPNNetwork(Document):
 
     def validate(self):
         # System fields come from the locked row: members bump the revision without touching `modified`.
-        locked = frappe.db.get_singles_dict(self.doctype, for_update=True, cast=True)
+        # Not get_singles_dict(cast=True): it casts an empty Date to 0001-01-01.
+        locked = self.load_locked()
         before = self.get_doc_before_save() or frappe._dict()
         for field in ("revision", "hub_digest", "retired_addresses", *DESK_ENTRANCE_FIELDS):
             self.set(field, locked.get(field))
