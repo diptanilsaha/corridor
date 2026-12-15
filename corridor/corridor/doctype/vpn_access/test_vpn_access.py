@@ -47,6 +47,8 @@ class TestVPNAccess(VPNTestCase):
             (lambda: self.grant(atlas.name), frappe.UniqueValidationError),
             (lambda: self.grant(self.hub.name, user=OTHER), frappe.ValidationError),
             (lambda: self.grant(atlas.name, user=OTHER, ports="22; drop"), frappe.ValidationError),
+            # Only an empty field means all ports, not what is left of a deleted list.
+            (lambda: self.grant(atlas.name, user=OTHER, ports=", ,"), frappe.ValidationError),
             (lambda: self.act(ENGINEER, lambda: frappe.get_list("VPN Access")), frappe.PermissionError),
         ):
             with self.assertRaises(error):

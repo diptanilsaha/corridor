@@ -6,7 +6,6 @@ from urllib.parse import urlencode, urlsplit
 
 import frappe
 from frappe import _
-from frappe.permissions import ALL_USER_ROLE, GUEST_ROLE
 from frappe.share import add_docshare
 from frappe.utils import add_to_date, cint, get_datetime, get_url, now_datetime
 
@@ -78,7 +77,7 @@ class VPNServer(VPNMember):
             return
         if not VPNNetwork.is_eligible(self.user, self.doctype):
             frappe.throw(_("The host user must be enabled and have the VPN Host role"))
-        if not self.has_dedicated_user:
+        if not self.has_dedicated_user():
             frappe.throw(_("The host user must have only the VPN Host role"))
 
     def on_trash(self):
@@ -89,9 +88,9 @@ class VPNServer(VPNMember):
     def after_delete(self):
         """Its host user's token must stop working with it. Each server has its own user."""
         super().after_delete()
-        if not self.has_dedicated_user:
+        if not self.has_dedicated_user():
             return
-        user = frappe.get_doc("User", self.user)
+        user = frappe.get_doc("User", self.user, for_update=True)
         user.enabled = 0
         user.api_key = None
         user.save(ignore_permissions=True)
@@ -103,15 +102,17 @@ class VPNServer(VPNMember):
         self.issue_token()
 
     def onload(self):
+        network_hub = frappe.db.get_single_value("VPN Network", "hub")
+        self.set_onload("is_hub", self.name == network_hub)  # the hub cannot enroll again
         if self.wake_missing:
             self.set_onload("wake", str(VPNNetwork.get_wake_path()))
-        if self.public_key or not self.has_permission("write") or not self.has_dedicated_user:
+        if self.public_key or not self.has_permission("write") or not self.has_dedicated_user():
             return
         if not self.enroll_before or now_datetime() > get_datetime(self.enroll_before):
             self.set_onload("enrollment", {"expired": True})
             return
         # Until the network has a hub, a server enrolls as the hub, on this site's own machine.
-        hub = not frappe.db.get_single_value("VPN Network", "hub")
+        hub = not network_hub
         enrollment = {"expired": False, "expires": self.enroll_before, "hub": hub}
         # Not the request's host: managers may work at the hub's VPN address, which a new host cannot reach.
         url = self.get_hub_url() if hub else get_url(allow_header_override=False).rstrip("/")
@@ -143,7 +144,7 @@ class VPNServer(VPNMember):
             f"printf 'Authorization: token %s\\n' '{token}' | "
             f'curl -fsS --connect-timeout 10 --max-time 60 -H @-{host} "{agent}" -o /tmp/corridor-host.py && '
             f"printf '%s\\n' '{token}' | "
-            f"sudo python3 /tmp/corridor-host.py enroll --url {url} --server {self.name}"
+            f"sudo python3 /tmp/corridor-host.py enroll --url {shlex.quote(url)} --server {self.name}"
         )
         if hub:
             command += f" --site {site} --hub-wake {shlex.quote(str(VPNNetwork.get_wake_path()))}"
@@ -164,17 +165,22 @@ class VPNServer(VPNMember):
         user.insert(ignore_permissions=True)
         return user.name
 
-    @property
     def has_dedicated_user(self) -> bool:
-        """Managers see this user's token, so it must not hold more than the VPN Host role.
-        Frappe gives Administrator every role."""
-        return set(frappe.get_roles(self.user)) <= {"VPN Host", ALL_USER_ROLE, GUEST_ROLE}
+        """Managers see this user's token, so it must not hold more than the VPN Host role. A locked read:
+        Frappe caches roles. Administrator has its own Has Role rows."""
+        roles = frappe.qb.get_query(
+            "Has Role",
+            fields=["role"],
+            filters={"parenttype": "User", "parent": self.user},
+            for_update=True,
+        ).run(pluck=True)
+        return set(roles) <= {"VPN Host"}
 
     def issue_token(self) -> str:
         """A new API secret for the host user. The previous one stops working."""
-        if not self.has_dedicated_user:
+        if not self.has_dedicated_user():
             frappe.throw(_("The host user must have only the VPN Host role"))
-        user = frappe.get_doc("User", self.user)
+        user = frappe.get_doc("User", self.user, for_update=True)
         user.api_key = user.api_key or frappe.generate_hash(length=15)
         secret = frappe.generate_hash(length=15)
         user.api_secret = secret
@@ -294,10 +300,10 @@ class VPNServer(VPNMember):
     def is_hub_ping(ping: dict) -> bool:
         if set(ping) != {"reachable", "rtt_ms"} or type(ping["reachable"]) is not bool:
             return False
-        rtt = ping["rtt_ms"]
+        round_trip = ping["rtt_ms"]
         if not ping["reachable"]:
-            return rtt is None
-        return type(rtt) in (int, float) and 0 <= rtt < 60000
+            return round_trip is None
+        return type(round_trip) in (int, float) and 0 <= round_trip < 60000
 
     def record_report(
         self,
@@ -317,7 +323,7 @@ class VPNServer(VPNMember):
             "apply_success": digest is not None,
             "reported_digest": digest,
             "reported_at": now_datetime(),
-            "agent_outdated": agent != WireGuard.agent_digest(),
+            "agent_outdated": agent != WireGuard.get_agent_digest(),
             "hub_rtt_ms": (hub_ping or {}).get("rtt_ms") or 0,
             "hub_unreachable": bool(hub_ping) and not hub_ping["reachable"],
         }

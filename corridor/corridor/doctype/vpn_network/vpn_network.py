@@ -88,7 +88,7 @@ class VPNNetwork(Document):
         self.validate_hub(before.hub)
         DeskEntrance(self).validate(before)
         if self.telemetry and self.telemetry != before.telemetry:
-            Telemetry(self).credential()
+            Telemetry(self).get_credential()
         if any(
             self.get(field) != before.get(field)
             for field in (
@@ -106,9 +106,12 @@ class VPNNetwork(Document):
 
     def on_update(self):
         if self.has_value_changed("revision") or self.has_value_changed("stale_minutes"):
-            self.refresh_statuses()
+            self.refresh_statuses(
+                adds_rules=self.has_value_changed("access_control") or self.has_value_changed("hub")
+            )
         if self.has_value_changed("vpn_only_desk") and self.vpn_only_desk:
-            RequestCheck(self).clear_staff_sessions()
+            # Frappe commits after each deleted session, which would end this save's transaction early.
+            frappe.db.after_commit.add(RequestCheck(self).clear_staff_sessions)
 
     def validate_hub(self, previous: str | None):
         if previous and self.hub != previous:
@@ -123,19 +126,23 @@ class VPNNetwork(Document):
         if not hub or not hub.enabled or not hub.public_key or not self.is_eligible(hub.user, "VPN Server"):
             frappe.throw(_("The hub must be an enabled server with a key, whose user has the VPN Host role"))
 
-    def advance_revision(self) -> int:
+    def advance_revision(self, adds_rules: bool = False) -> int:
+        """`adds_rules` when the change can add access rules, such as a new member or grant."""
         self.db_set({"revision": cint(self.revision) + 1, "hub_digest": None}, update_modified=False)
         if self.hub:
             self.wake_hub()
-        self.refresh_statuses()
+        self.refresh_statuses(adds_rules=adds_rules)
         return self.revision
 
-    def refresh_statuses(self, name: str | None = None):
+    def refresh_statuses(self, name: str | None = None, adds_rules: bool = False):
         """Store each server's status, or only server `name`'s after its report. A change runs the
-        VPN Server Health notification."""
+        VPN Server Health notification. Only a change that adds access rules checks their limit, so
+        removing grants or devices always works."""
         if not self.hub:
             return
         membership = Membership.load(self, name)
+        if adds_rules:
+            membership.validate_access_rules()
         deadline = add_to_date(now_datetime(), minutes=-(cint(self.stale_minutes) or 5))
         filters = {"name": name} if name else None
         servers = frappe.qb.get_query(
@@ -144,12 +151,13 @@ class VPNNetwork(Document):
         for server in servers.run(as_dict=True):
             status = self.get_server_status(server, membership, deadline)
             if status != server.status:
-                frappe.get_doc("VPN Server", server.name).db_set("status", status, update_modified=False)
+                document = frappe.get_doc("VPN Server", server.name, for_update=True)
+                document.db_set("status", status, update_modified=False)
 
     @staticmethod
     def record_handshakes(handshakes: dict[str, int]):
         """Store each member's latest handshake from the hub. Moves under a minute are not written,
-        so an active peer costs about one write per WireGuard rekey."""
+        so an active peer costs about one write per WireGuard rekey. An older report never moves it back."""
         for doctype in MEMBER_ROLES:
             fields = ["name", "public_key", "last_handshake"]
             for member in frappe.qb.get_query(doctype, fields=fields, for_update=True).run(as_dict=True):
@@ -159,7 +167,7 @@ class VPNNetwork(Document):
                 seen = convert_utc_to_system_timezone(datetime.fromtimestamp(seconds, UTC)).replace(
                     tzinfo=None
                 )
-                if not member.last_handshake or abs((seen - member.last_handshake).total_seconds()) >= 60:
+                if not member.last_handshake or (seen - member.last_handshake).total_seconds() >= 60:
                     frappe.db.set_value(doctype, member.name, "last_handshake", seen, update_modified=False)
 
     @staticmethod
@@ -195,26 +203,30 @@ class VPNNetwork(Document):
 
     @staticmethod
     def is_eligible(user: str, doctype: str) -> bool:
-        enabled = frappe.db.get_value("User", user, "enabled")
-        return bool(enabled) and MEMBER_ROLES[doctype] in frappe.get_roles(user)
+        """Locked reads: Frappe caches roles, and a plain read can be older than the network lock.
+        Frappe gives Administrator every role without Has Role rows."""
+        if not frappe.db.get_value("User", user, "enabled", for_update=True):
+            return False
+        role = {"parenttype": "User", "parent": user, "role": MEMBER_ROLES[doctype]}
+        return user == "Administrator" or bool(frappe.db.get_value("Has Role", role, for_update=True))
 
     def allocate_address(self) -> str:
         """Reserve capacity for disabled members too, so enabling one cannot overflow the hub."""
         if not self.subnet:
             frappe.throw(_("Set the network subnet first"))
-        used = {
-            address
-            for doctype in MEMBER_ROLES
-            for address in frappe.qb.get_query(doctype, fields=["address"], for_update=True).run(pluck=True)
-        } | set(self.get_retired_addresses())
+        used = set(self.get_retired_addresses())
+        for doctype in MEMBER_ROLES:
+            used.update(frappe.qb.get_query(doctype, fields=["address"], for_update=True).run(pluck=True))
         if len(used) >= MAX_PEERS + 1:
-            frappe.throw(_("Network member limit reached; delete unused members first"))
-        address = next(
-            (str(ip) for ip in WireGuard.parse_subnet(self.subnet).hosts() if str(ip) not in used), None
+            frappe.throw(_("The network has its maximum number of members. Delete unused members first."))
+        for host in WireGuard.parse_subnet(self.subnet).hosts():
+            if str(host) not in used:
+                return str(host)
+        frappe.throw(
+            _(
+                "The subnet has no free address. Delete unused members; their addresses free up once the hub applies that."
+            )
         )
-        if not address:
-            frappe.throw(_("Subnet exhausted"))
-        return address
 
     def retire_address(self, address: str):
         """Keep a deleted member's address until the hub applies the current revision, which lacks it."""
@@ -237,17 +249,17 @@ class VPNNetwork(Document):
     def get_configuration(self, member) -> dict:
         snapshot = Membership.load(self, member.name).get_configuration(member)
         if member.name == self.hub:
-            self.issue_hub_digest(snapshot)
+            snapshot["revision"] = self.issue_hub_digest(WireGuard.get_digest(snapshot))
         return snapshot
 
-    def issue_hub_digest(self, snapshot: dict):
-        """One hub digest per revision, so owner changes that skip User hooks still advance it."""
-        digest = WireGuard.digest(snapshot)
-        if self.hub_digest == digest:
-            return
-        if self.hub_digest:
-            snapshot["revision"] = self.advance_revision()
-        self.db_set("hub_digest", digest, update_modified=False)
+    def issue_hub_digest(self, digest: str) -> int:
+        """One hub digest per revision, so owner changes that skip User hooks still advance it. Returns
+        the revision for this digest."""
+        if self.hub_digest != digest:
+            if self.hub_digest:
+                self.advance_revision()
+            self.db_set("hub_digest", digest, update_modified=False)
+        return self.revision
 
     @frappe.whitelist(methods=["POST"])
     def invite_engineers(self, emails: str) -> dict:
@@ -264,7 +276,7 @@ class VPNNetwork(Document):
         return SetupChecklist(self).get_steps()
 
     @frappe.whitelist(methods=["GET"])
-    def get_invitations(self) -> list[dict]:
+    def get_invitations(self) -> dict:
         return Invitations.get_pending()
 
     @frappe.whitelist(methods=["POST"])
@@ -278,7 +290,7 @@ class VPNNetwork(Document):
         Invitations.cancel(invitation)
 
     @staticmethod
-    def changes_membership(user, method: str) -> bool:
+    def is_membership_change(user, method: str) -> bool:
         """Whether a User change can change membership or the hub: only these take the network lock."""
         relevant = set(MEMBER_ROLES.values())
         previous = user.get_doc_before_save()
@@ -292,6 +304,8 @@ class VPNNetwork(Document):
     def on_user_change(self, user, method: str):
         """Track owner eligibility changes; keep the hub eligible."""
         roles = {row.role for row in user.roles}
+        previous = user.get_doc_before_save()
+        had = {row.role for row in previous.roles} if previous and previous.enabled else set()
         hub_user = frappe.db.get_value("VPN Server", self.hub, "user", for_update=True) if self.hub else None
         if hub_user == user.name and (method == "on_trash" or not user.enabled or "VPN Host" not in roles):
             frappe.throw(_("The hub account must stay enabled with the VPN Host role"))
@@ -299,12 +313,14 @@ class VPNNetwork(Document):
             frappe.db.get_value(doctype, {owner: user.name, "enabled": 1}, for_update=True)
             for doctype, owner in MEMBER_OWNERS.items()
         ):
-            self.advance_revision()
+            self.advance_revision(
+                adds_rules=bool(user.enabled and (roles - had) & set(MEMBER_ROLES.values()))
+            )
 
 
 class VPNMember(Document):
     """A VPN Server or VPN Device. Its address is reused only after it is deleted and the hub has
-    applied that; membership changes advance the network revision."""
+    applied that."""
 
     system_fields = ("address", "last_handshake")
 
@@ -325,6 +341,8 @@ class VPNMember(Document):
             if self.public_key
             else None
         )
+        if before and self.public_key != before.public_key:  # the last handshake was the old key's
+            self.last_handshake = None
         if self.public_key and any(
             frappe.db.get_value(
                 doctype, {"public_key": self.public_key, "name": ("!=", self.name)}, for_update=True
@@ -337,10 +355,14 @@ class VPNMember(Document):
 
     def on_update(self):
         if self.has_value_changed("enabled") or self.has_value_changed("public_key"):
-            VPNNetwork.load_locked().advance_revision()
+            before = self.get_doc_before_save()
+            joins = bool(
+                self.enabled and self.public_key and not (before and before.enabled and before.public_key)
+            )
+            VPNNetwork.load_locked().advance_revision(adds_rules=joins)
 
     def on_trash(self):
-        """Lock before Frappe deletes the row, or allocation could deadlock on it."""
+        """Frappe has locked this row already, so a concurrent change may deadlock and be retried."""
         VPNNetwork.load_locked()
 
     def after_delete(self):
@@ -367,7 +389,7 @@ def refresh_statuses():
 
 
 def on_user_change(user, method=None):
-    if VPNNetwork.changes_membership(user, method):
+    if VPNNetwork.is_membership_change(user, method):
         VPNNetwork.load_locked().on_user_change(user, method)
 
 

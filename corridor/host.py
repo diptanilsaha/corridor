@@ -37,9 +37,12 @@ ACCESS_TABLE = "inet corridor_access"
 # Absolute paths, so the agent never depends on PATH.
 WG, NFT, SYSTEMCTL, PYTHON = "/usr/bin/wg", "/usr/sbin/nft", "/usr/bin/systemctl", "/usr/bin/python3"
 IP, SYSCTL, NGINX, APT_GET = "/usr/sbin/ip", "/usr/sbin/sysctl", "/usr/sbin/nginx", "/usr/bin/apt-get"
-OPENSSL = "/usr/bin/openssl"
+OPENSSL, PING = "/usr/bin/openssl", "/usr/bin/ping"
 HUB_PORT = 51820
 MAX_PEERS = 10000
+# Each access rule is up to 7 nft rules in one chain. Loading the chain slows with its square, and every
+# forwarded packet walks it: 1,000 rules took about 2.5 s to load and added about 2 ms per round trip.
+MAX_ACCESS_RULES = 1000
 # Peers per `wg set` call, so a full hub fits in a few calls well under the kernel's argument limit.
 PEERS_PER_SET = 200
 WIREGUARD_DIR = Path("/etc/wireguard")
@@ -52,7 +55,6 @@ ENTRANCE = Path("/etc/nginx/conf.d/corridor-desk.conf")
 CA_DAYS, CERTIFICATE_DAYS, RENEW_DAYS = 3650, 90, 30
 # A minimal config, so openssl adds no default extensions such as CA:TRUE to the entrance certificate.
 OPENSSL_CONFIG = "[req]\ndistinguished_name = dn\n[dn]\n"
-# What the hub reports about its Desk entrance.
 ENTRANCE_FIELDS = ("https", "name", "expires", "ca_certificate", "ca_fingerprint", "error")
 SITE_NAME = r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}"
 UPDATE_SERVICE = """[Unit]
@@ -276,7 +278,7 @@ server {
     server_name _;
     ssl_certificate $certificate;
     ssl_certificate_key $key;""")
-# About 140 bytes per hub peer, so the response cap leaves room for MAX_PEERS.
+# About 140 bytes per hub peer and 70 per access rule, so MAX_PEERS and MAX_ACCESS_RULES stay far below it.
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
 
@@ -309,7 +311,7 @@ class WireGuard:
         # Never read dump or showconf: they contain private and preshared keys.
         return self.execute(WG, "show", self.interface, field).stdout.strip()
 
-    def peers(self) -> dict[str, tuple[str, str | None, str]]:
+    def get_peers(self) -> dict[str, tuple[str, str | None, str]]:
         """Live allowed IPs, endpoint and keepalive per peer."""
         fields = [
             dict(line.split("\t", 1) for line in self.show(field).splitlines())
@@ -320,7 +322,7 @@ class WireGuard:
             for key, allowed in fields[0].items()
         }
 
-    def handshakes(self) -> dict[str, int]:
+    def get_handshakes(self) -> dict[str, int]:
         """Unix time of each peer's latest handshake; 0 when there has been none."""
         return {
             key: int(seconds)
@@ -397,13 +399,18 @@ class WireGuard:
 
     @staticmethod
     def parse_ports(value) -> str:
-        """`""` for all ports, else merged ports and ranges such as `22,443,8000-8005`."""
+        """`""` for all ports, else merged ports and ranges such as `22,443,8000-8005`. Only an empty
+        value means all ports: a stray comma or an open range is an error."""
         if not isinstance(value, str):
             raise TypeError("Expected ports")
+        if not value.strip():
+            return ""
         ranges = []
-        for part in [part.strip() for part in value.split(",") if part.strip()]:
-            low, _, high = part.partition("-")
-            if not low.isdecimal() or (high and not high.isdecimal()):
+        for part in (entry.strip() for entry in value.split(",")):
+            if not part:
+                raise ValueError("Ports have an empty entry between commas")
+            low, separator, high = part.partition("-")
+            if not low.isdecimal() or (separator and not high.isdecimal()):
                 raise ValueError(f"{part!r} is not a port or a range such as 8000-8005")
             low, high = int(low), int(high or low)
             if not 1 <= low <= high <= 65535:
@@ -418,12 +425,12 @@ class WireGuard:
         return ",".join(f"{low}-{high}" if high > low else str(low) for low, high in merged)
 
     @staticmethod
-    def agent_digest() -> str:
+    def get_agent_digest() -> str:
         """SHA-256 of this file. The app compares it with its own copy to find outdated agents."""
         return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
     @staticmethod
-    def digest(snapshot: dict) -> str:
+    def get_digest(snapshot: dict) -> str:
         """Identify desired state without the global revision, so unrelated membership changes keep it."""
         desired = {key: value for key, value in snapshot.items() if key != "revision"}
         return hashlib.sha256(json.dumps(desired, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -480,7 +487,7 @@ class ControlPlane:
             args["wake"] = wake
         if entrance is not None:
             args["entrance"] = entrance
-        self._call("report", {**args, "agent": WireGuard.agent_digest()})
+        self._call("report", {**args, "agent": WireGuard.get_agent_digest()})
 
     def enroll(self, public_key: str, hub: bool, addresses: list[str] | None = None) -> dict:
         args = {"public_key": public_key, "hub": hub}
@@ -505,7 +512,9 @@ class ControlPlane:
         with self.opener.open(Request(self.url, data=body, headers=headers), timeout=15) as response:
             raw = response.read(MAX_RESPONSE_BYTES + 1)
         if len(raw) > MAX_RESPONSE_BYTES:
-            raise ValueError("Response too large")
+            raise MissingRequirement(
+                "The app's response is over 4 MiB. Upgrade the app, which refuses such changes."
+            )
         return json.loads(raw)["message"]
 
 
@@ -527,22 +536,22 @@ class Host:
 
         def report(revision, digest):
             if hub:
-                handshakes = self.read_handshakes() if digest else None
+                handshakes = self.get_latest_handshakes() if digest else None
                 control_plane.report(
                     revision,
                     digest,
                     handshakes=handshakes,
-                    wake=self.woken() is not None,
+                    wake=self.get_wake_time() is not None,
                     entrance=Entrance.get_served(state),
                 )
             else:
-                control_plane.report(revision, digest, hub_ping=self.hub_ping() if digest else None)
+                control_plane.report(revision, digest, hub_ping=self.get_hub_ping() if digest else None)
 
         # systemd drops a wake that comes while the agent runs, so the agent runs again.
         for _ in range(3):
-            woken = self.woken()
+            woken = self.get_wake_time()
             result = self.converge(state, control_plane.get_configuration, report)
-            if self.woken() == woken:
+            if self.get_wake_time() == woken:
                 break
         return result
 
@@ -553,21 +562,21 @@ class Host:
         if not path.exists() or path.read_text() != text:
             Installer.write(path, text, 0o600)
 
-    def woken(self) -> int | None:
+    def get_wake_time(self) -> int | None:
         wake = self.config.get("wake")
         try:
             return Path(wake).stat().st_mtime_ns if wake else None
         except OSError:
             return None
 
-    def read_handshakes(self) -> dict[str, int] | None:
+    def get_latest_handshakes(self) -> dict[str, int] | None:
         """None when `wg` cannot answer, so a broken read never stops the report."""
         try:
-            return self.wireguard.handshakes()
+            return self.wireguard.get_handshakes()
         except (OSError, ValueError, subprocess.SubprocessError):
             return None
 
-    def hub_ping(self) -> dict | None:
+    def get_hub_ping(self) -> dict | None:
         """One ping to the hub through the tunnel, the path engineers use. None when the probe cannot
         run, so a broken probe never stops the report."""
         if not self.hub_address:
@@ -594,7 +603,7 @@ class Host:
             self.validate(snapshot)
             if snapshot["topology"] == "spoke" and snapshot["peers"]:
                 self.hub_address = snapshot["peers"][0]["address"]
-            digest = WireGuard.digest(snapshot)
+            digest = WireGuard.get_digest(snapshot)
             self.stage = "state"
             self.accept_revision(state / "revision.json", snapshot["revision"], digest)
             if snapshot["topology"] == "hub":
@@ -668,6 +677,7 @@ class Host:
             or type(access["restricted"]) is not bool
             or not isinstance(access["services"], list)
             or not isinstance(access["rules"], list)
+            or len(access["rules"]) > MAX_ACCESS_RULES
             or (access["rules"] and not access["restricted"])
         ):
             raise ValueError("Invalid access rules")
@@ -712,7 +722,7 @@ class Host:
         """Remove unwanted peers first, then set changed ones. The private key is never touched."""
         if self.wireguard.show("public-key") != self.public_key:
             raise ValueError("Interface public key does not match host identity")
-        live = self.wireguard.peers()
+        live = self.wireguard.get_peers()
         wanted = {peer["public_key"] for peer in snapshot["peers"]}
         changes = [(key, "remove") for key in sorted(set(live) - wanted)]
         for peer in snapshot["peers"]:
@@ -780,7 +790,7 @@ class Host:
         )
 
     def ping(self, address: str) -> dict:
-        command = ("ping", "-n", "-c", "1", "-W", "1", "-I", self.wireguard.interface, "--", address)
+        command = (PING, "-n", "-c", "1", "-W", "1", "-I", self.wireguard.interface, "--", address)
         result = self.wireguard.execute(*command, timeout=3, check=False)
         # Exit 1 is a measured "no reply"; exit 2 means the probe itself failed.
         if result.returncode not in (0, 1):
@@ -823,7 +833,7 @@ class Installer:
         private_key = self.wireguard.execute(WG, "genkey").stdout.strip()
         public_key = self.wireguard.execute(WG, "pubkey", input=private_key + "\n").stdout.strip()
         self.stage = "enroll"
-        addresses = self.public_addresses() if wake else None
+        addresses = self.get_public_addresses() if wake else None
         result = control_plane.enroll(public_key, hub=wake is not None, addresses=addresses)
         subnet = WireGuard.parse_subnet(result["subnet"])
         address = WireGuard.parse_address(result["address"], subnet)
@@ -937,7 +947,7 @@ class Installer:
             )
         self.wireguard.execute(SYSTEMCTL, "reload", "nginx", timeout=60)
 
-    def public_addresses(self) -> list[str]:
+    def get_public_addresses(self) -> list[str]:
         """The public source addresses of this host's default routes, offered as the hub endpoint.
         A manager confirms one: behind NAT or a floating address only they know the right one."""
         found = []
@@ -1046,13 +1056,24 @@ class Entrance:
         self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
         with (self.state / "entrance.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            wanted = self.read(self.state / "desk.json")
+            try:
+                wanted, recorded = (
+                    self.read(self.state / "desk.json"),
+                    self.read(self.certificates / "ca.json"),
+                )
+            except MissingRequirement as damaged:
+                # Keep serving as before, since a new CA needs every device to trust it again, and tell Desk.
+                served = self.get_served(self.state) or {**dict.fromkeys(ENTRANCE_FIELDS), "https": False}
+                Installer.write(
+                    self.state / "entrance.json", json.dumps({**served, "error": str(damaged)}) + "\n", 0o600
+                )
+                raise
             name = wanted.get("name") and WireGuard.parse_hostname(wanted["name"])
             # `name` tells the app which Desk Hostname this serves, so it never links to one still pending.
             served = {**dict.fromkeys(ENTRANCE_FIELDS), "https": False, "name": name}
             try:
                 self.stage = "certificate"
-                served.update(self.keep_certificates(name))
+                served.update(self.keep_certificates(name, recorded))
             except (OSError, subprocess.SubprocessError) as failed:
                 served["error"] = f"Could not make the hub's certificate: {self.describe(failed)}"
             https = wanted.get("https") is True and served["expires"] is not None
@@ -1064,18 +1085,21 @@ class Entrance:
             except ValueError as rejected:
                 served["error"] = str(rejected)
                 raise
+            except (OSError, subprocess.SubprocessError) as failed:
+                served["error"] = f"Could not reload nginx: {self.describe(failed)}"
+                raise
             finally:
                 Installer.write(self.state / "entrance.json", json.dumps(served) + "\n", 0o600)
             return served
 
-    def keep_certificates(self, name: str | None) -> dict:
+    def keep_certificates(self, name: str | None, recorded: dict) -> dict:
         """Make the CA once per Desk Hostname, since its name constraint names it, and the entrance
         certificate when it is missing, older than the CA or near its end."""
         self.certificates.mkdir(mode=0o700, exist_ok=True)
         ca, certificate = self.certificates / "ca.crt", self.certificates / "desk.crt"
         config = self.certificates / "openssl.cnf"
         config.write_text(OPENSSL_CONFIG)
-        if self.read(self.certificates / "ca.json") != {"name": name} or not ca.exists():
+        if recorded != {"name": name} or not ca.exists():
             certificate.unlink(missing_ok=True)
             self.make_ca(config, name)
             Installer.write(self.certificates / "ca.json", json.dumps({"name": name}) + "\n", 0o600)
@@ -1130,12 +1154,13 @@ class Entrance:
         )
 
     def make_key_pair(self, config: Path, stem: str, days: int, subject: str, *extensions: str, signer=()):
-        key = self.certificates / f"{stem}.key"
+        """Made beside the current pair and moved in after, so a failed run leaves that pair whole."""
+        key, certificate = self.certificates / f"{stem}.key.new", self.certificates / f"{stem}.crt.new"
         command = ["req", "-x509", "-new", "-config", str(config), "-newkey", "ec", "-pkeyopt"]
         command += ["ec_paramgen_curve:P-256", "-noenc", "-keyout", str(key)]
         command += [
             "-out",
-            str(self.certificates / f"{stem}.crt"),
+            str(certificate),
             "-days",
             str(days),
             "-subj",
@@ -1146,6 +1171,8 @@ class Entrance:
             command += ["-addext", extension]
         self.openssl(*command)
         key.chmod(0o600)
+        key.replace(key.with_suffix(""))
+        certificate.replace(certificate.with_suffix(""))
 
     def openssl(self, *arguments: str, check: bool = True) -> subprocess.CompletedProcess:
         return self.installer.wireguard.execute(OPENSSL, *arguments, check=check, timeout=60)
@@ -1158,17 +1185,27 @@ class Entrance:
 
     @staticmethod
     def get_served(state: Path) -> dict | None:
-        """What the entrance last served, for the hub's report. None before its first run."""
-        record = Entrance.read(state / "entrance.json")
+        """What the entrance last served, for the hub's report. None before its first run, or when the
+        record is damaged: the entrance's next run writes it again."""
+        try:
+            record = Entrance.read(state / "entrance.json")
+        except ValueError:
+            return None
         return {field: record.get(field) for field in ENTRANCE_FIELDS} if record else None
 
     @staticmethod
     def read(path: Path) -> dict:
+        """{} when the file does not exist yet. A damaged file raises: a missing CA record would make a
+        new CA, which every device must trust again."""
         try:
             data = json.loads(path.read_text())
-        except (OSError, ValueError):
+        except FileNotFoundError:
             return {}
-        return data if isinstance(data, dict) else {}
+        except (OSError, ValueError) as error:
+            raise MissingRequirement(f"Could not read {path}. Fix or remove it.") from error
+        if not isinstance(data, dict):
+            raise MissingRequirement(f"Could not read {path}. Fix or remove it.")
+        return data
 
 
 def main():

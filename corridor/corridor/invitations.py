@@ -13,10 +13,12 @@ class Invitations:
     invite API, these act for them after VPN Network's permission check, on this app's invitations only."""
 
     @staticmethod
-    def get_pending() -> list[dict]:
+    def get_pending() -> dict:
+        """The latest 50 pending invitations, and how many are pending in all."""
+        filters = {"app_name": APP, "status": "Pending"}
         invitations = frappe.get_all(
             "User Invitation",
-            filters={"app_name": APP, "status": "Pending"},
+            filters=filters,
             fields=["name", "email", "invited_by", "email_sent_at"],
             order_by="creation desc",
             limit=50,
@@ -25,7 +27,7 @@ class Invitations:
         mail = Invitations.get_mail([invitation.email for invitation in invitations], min(sent, default=None))
         for invitation in invitations:
             invitation.update(mail.get(invitation.email, {}))
-        return invitations
+        return {"invitations": invitations, "total": frappe.db.count("User Invitation", filters)}
 
     @staticmethod
     def resend(name: str) -> dict:

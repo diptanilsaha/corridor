@@ -75,7 +75,12 @@ class DeskEntrance:
     def certificate_problem(self) -> str | None:
         network = self.network
         if network.desk_certificate_error:
-            return _("The hub cannot serve Desk over HTTPS: {0}").format(network.desk_certificate_error)
+            return _("The hub's Desk entrance has a problem: {0}").format(network.desk_certificate_error)
+        expires = network.desk_https and network.desk_certificate_expires
+        if network.https_entrance and expires and getdate(expires) < getdate():
+            return _("The hub's Desk certificate expired on {0}. Check corridor-entrance on the hub.").format(
+                formatdate(expires)
+            )
         if self.is_https_served and date_diff(network.desk_certificate_expires, getdate()) < 14:
             return _("The hub's Desk certificate expires on {0}. Check corridor-entrance on the hub.").format(
                 formatdate(network.desk_certificate_expires)
@@ -109,6 +114,8 @@ class DeskEntrance:
         if not isinstance(entrance["https"], bool) or not DeskEntrance.is_ca(
             entrance["ca_certificate"], entrance["ca_fingerprint"]
         ):
+            return False
+        if entrance["https"] and not (expires and entrance["ca_certificate"]):
             return False
         try:
             if name is not None and WireGuard.parse_hostname(name) != name:

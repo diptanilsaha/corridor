@@ -24,7 +24,6 @@ class VPNNetworkForm {
 		frm.add_custom_button(__("Servers"), () => frappe.set_route("List", "VPN Server"));
 	}
 
-	// The setup checklist: each step's state, and what to do about an open one.
 	render_setup() {
 		frappe
 			.xcall("run_doc_method", { ...NETWORK, method: "get_setup" }, "GET")
@@ -37,9 +36,11 @@ class VPNNetworkForm {
 		// The hub's and its certificate's problems stay in view after setup too.
 		const { problem } = steps.find((step) => step.key === "agent");
 		const { certificate_problem } = steps.find((step) => step.key === "entrance");
+		const warnings = [];
+		if (problem) warnings.push(__("The hub is {0}. See the VPN Server list.", [__(problem)]));
+		if (certificate_problem) warnings.push(frappe.utils.escape_html(certificate_problem));
 		frm.set_intro("");
-		if (problem) frm.set_intro(__("The hub is {0}. See the VPN Server list.", [__(problem)]), "red");
-		else if (certificate_problem) frm.set_intro(frappe.utils.escape_html(certificate_problem), "red");
+		if (warnings.length) frm.set_intro(warnings.join("<br>"), "red");
 		const current = steps.find((step) => !step.done);
 		frm.toggle_display("setup_section", Boolean(current));
 		const wrapper = frm.get_field("setup").$wrapper.empty();
@@ -123,7 +124,7 @@ class VPNNetworkForm {
 			callback: ({ message }) => {
 				dialog.hide();
 				const invited = message.invited_emails.map(
-					(email) => `${email} (${VPNNetworkForm.mail_state(message.mail[email])})`
+					(email) => `${email} (${VPNNetworkForm.get_mail_state(message.mail[email])})`
 				);
 				frappe.msgprint(
 					[
@@ -142,21 +143,22 @@ class VPNNetworkForm {
 		});
 	}
 
-	// Pending invitations with the state of their emails, to send again or cancel.
 	render_invitations() {
 		const frm = this.frm;
-		frappe.xcall("run_doc_method", { ...NETWORK, method: "get_invitations" }, "GET").then((invitations) => {
-			frm.toggle_display("invitations_section", invitations.length > 0);
+		frappe.xcall("run_doc_method", { ...NETWORK, method: "get_invitations" }, "GET").then(({ invitations, total }) => {
+			frm.toggle_display("invitations_section", total > 0);
 			const wrapper = frm.get_field("invitations").$wrapper.empty();
-			$(`<div class="mb-3 text-muted"></div>`)
-				.text(__("{0} not accepted yet", [invitations.length]))
-				.appendTo(wrapper);
+			const summary =
+				total > invitations.length
+					? __("{0} not accepted yet. The latest {1} are shown.", [total, invitations.length])
+					: __("{0} not accepted yet", [total]);
+			$(`<div class="mb-3 text-muted"></div>`).text(summary).appendTo(wrapper);
 			for (const invitation of invitations) {
 				const row = $(`<div class="d-flex align-items-center mb-2">
 					<div class="flex-grow-1"><div class="invite-email"></div><div class="invite-state small text-muted"></div></div>
 				</div>`).appendTo(wrapper);
 				row.find(".invite-email").text(invitation.email);
-				row.find(".invite-state").text(VPNNetworkForm.mail_state(invitation));
+				row.find(".invite-state").text(VPNNetworkForm.get_mail_state(invitation));
 				const button = (label, action) =>
 					$(`<button class="btn btn-xs btn-default ml-2"></button>`).text(label).on("click", action).appendTo(row);
 				button(__("Resend"), () =>
@@ -167,7 +169,7 @@ class VPNNetworkForm {
 							args: JSON.stringify({ invitation: invitation.name }),
 						})
 						.then((message) => {
-							const state = `${invitation.email}: ${VPNNetworkForm.mail_state(message)}`;
+							const state = `${invitation.email}: ${VPNNetworkForm.get_mail_state(message)}`;
 							frappe.show_alert({ message: frappe.utils.escape_html(state) });
 							this.render_invitations();
 						})
@@ -189,11 +191,12 @@ class VPNNetworkForm {
 		});
 	}
 
-	// Frappe sends the invitation email at once, so this is its final state.
-	static mail_state(mail) {
+	// Frappe keeps no link from an invitation to its email, so this is the latest email to the address.
+	static get_mail_state(mail) {
 		if (!mail?.mail) return __("no email found");
-		if (mail.mail === "Sent") return __("email sent");
-		if (mail.mail === "Error") return __("email failed: {0}", [mail.mail_error || __("see the Email Queue")]);
-		return __("email queued");
+		if (mail.mail === "Sent") return __("latest email to this address sent");
+		if (mail.mail === "Error")
+			return __("latest email to this address failed: {0}", [mail.mail_error || __("see the Email Queue")]);
+		return __("latest email to this address: {0}", [__(mail.mail)]);
 	}
 }

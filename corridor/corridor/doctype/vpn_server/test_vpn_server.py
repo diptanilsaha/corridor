@@ -78,12 +78,12 @@ class TestVPNServer(VPNTestCase):
                 "report",
                 revision=snapshot["revision"],
                 success=True,
-                digest=WireGuard.digest(snapshot),
+                digest=WireGuard.get_digest(snapshot),
                 **agent,
             )
             return frappe.db.get_value("VPN Server", atlas.name, "agent_outdated")
 
-        self.assertEqual(report(agent=WireGuard.agent_digest()), 0)
+        self.assertEqual(report(agent=WireGuard.get_agent_digest()), 0)
         self.assertEqual(report(agent="0" * 64), 1)
         with self.assertRaises(TypeError):
             report()
@@ -102,8 +102,8 @@ class TestVPNServer(VPNTestCase):
                 "report",
                 revision=snapshot["revision"],
                 success=True,
-                digest=WireGuard.digest(snapshot),
-                agent=WireGuard.agent_digest(),
+                digest=WireGuard.get_digest(snapshot),
+                agent=WireGuard.get_agent_digest(),
                 hub_ping=hub_ping,
             )
             row = frappe.db.get_value(
@@ -129,7 +129,7 @@ class TestVPNServer(VPNTestCase):
         host = server.user
         self.assertIn("VPN Host", frappe.get_roles(host))
         self.assertEqual(frappe.db.get_value("User", host, "user_type"), "Website User")
-        self.assertNotIn(server.address, self.peers())
+        self.assertNotIn(server.address, self.get_peers())
         self.assertEqual(frappe.db.get_value("VPN Server", server.name, "status"), "Not Enrolled")
         enrollment = self.enrollment(server.name)
         self.assertFalse(enrollment["expired"])
@@ -152,7 +152,7 @@ class TestVPNServer(VPNTestCase):
         self.assertNotEqual(new_secret, old_secret)
         self.assertEqual(result["token"].split(":")[1], new_secret)
         self.assertEqual(self.revision(), revision + 1)
-        self.assertIn(server.address, self.peers())
+        self.assertIn(server.address, self.get_peers())
         self.assertEqual(frappe.db.get_value("VPN Server", server.name, "status"), "Pending")
         with self.assertRaises(frappe.ValidationError):
             self.call(host, "VPN Server", server.name, "enroll", public_key=key(8))
@@ -210,11 +210,13 @@ class TestVPNServer(VPNTestCase):
 
     def test_enrollment_is_refused_late_for_the_hub_and_restarts_on_request(self):
         server = self.new_server()
-        later = add_to_date(now_datetime(), minutes=31)
-        with patch("corridor.corridor.doctype.vpn_server.vpn_server.now_datetime", return_value=later):
-            with self.assertRaises(frappe.ValidationError):
-                self.call(server.user, "VPN Server", server.name, "enroll", public_key=key(7))
-            self.assertTrue(self.enrollment(server.name)["expired"])
+        window = frappe.db.get_value("VPN Server", server.name, "enroll_before")
+        closed = add_to_date(now_datetime(), minutes=-1)
+        frappe.db.set_value("VPN Server", server.name, "enroll_before", closed, update_modified=False)
+        with self.assertRaises(frappe.ValidationError):
+            self.call(server.user, "VPN Server", server.name, "enroll", public_key=key(7))
+        self.assertTrue(self.enrollment(server.name)["expired"])
+        frappe.db.set_value("VPN Server", server.name, "enroll_before", window, update_modified=False)
         with self.assertRaises(frappe.ValidationError):
             self.call(HUB, "VPN Server", self.hub.name, "enroll", public_key=key(8))
         with self.assertRaises(frappe.PermissionError):
@@ -223,7 +225,7 @@ class TestVPNServer(VPNTestCase):
         self.call(server.user, "VPN Server", server.name, "enroll", public_key=key(7))
         self.call(MANAGER, "VPN Server", server.name, "new_enrollment")
         self.assertIsNone(frappe.db.get_value("VPN Server", server.name, "public_key"))
-        self.assertNotIn(server.address, self.peers())
+        self.assertNotIn(server.address, self.get_peers())
         self.assertFalse(self.enrollment(server.name)["expired"])
         self.call(server.user, "VPN Server", server.name, "enroll", public_key=key(9))
-        self.assertIn(server.address, self.peers())
+        self.assertIn(server.address, self.get_peers())

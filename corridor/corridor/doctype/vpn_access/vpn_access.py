@@ -36,16 +36,16 @@ class VPNAccess(Document):
 
     def on_update(self):
         if any(self.has_value_changed(field) for field in ("server", "user", "ports")):
-            self.advance_revision()
+            self.advance_revision(self.has_value_changed("server") or self.has_value_changed("user"))
 
     def on_trash(self):
         self.advance_revision()
 
     @staticmethod
-    def advance_revision():
+    def advance_revision(adds_rules: bool = False):
         network = VPNNetwork.load_locked()
         if network.access_control:
-            network.advance_revision()
+            network.advance_revision(adds_rules)
 
 
 def on_doctype_update():

@@ -5,7 +5,7 @@ Every host runs `host.py` as root. A VPN Server's form shows a one-time enrollme
 ## Prerequisites
 
 - Every host: systemd, Python 3.10+ and `curl`. Enrollment installs `wireguard-tools`, and `nftables` on the hub, with `apt-get` when they are missing.
-- Hub: the machine that runs this site's bench, with nginx, a public address and UDP 51820 open inbound. Engineers on IPv4-only networks cannot reach an IPv6-only hub.
+- Hub: the machine that runs this site's bench, with nginx, OpenSSL 3, a public address and UDP 51820 open inbound. Engineers on IPv4-only networks cannot reach an IPv6-only hub.
 - Spokes: HTTPS to this site outside the tunnel. This site's `host_name` config must be that HTTPS address.
 - Frappe Cloud: a paid image server for the hub. Run the commands as root in the server's **Web console**.
 
@@ -26,7 +26,7 @@ The command makes the keys on the host and installs:
 
 Browsers treat `http://<hub VPN address>` as insecure, so they hide WebCrypto and similar features. The hub can serve Desk over HTTPS with a certificate from its own CA. Each device trusts that CA once.
 
-`corridor-entrance.service` makes the CA in `/var/lib/corridor/ca/` on the hub's first run. The CA carries a name constraint: devices accept it only for the VPN subnet and **Desk Hostname**, never for other sites. The hub renews its 90-day certificate when under 30 days remain.
+`corridor-entrance.service` makes the CA in `/var/lib/corridor/ca/` on the hub's first run. The CA carries name constraints for the VPN subnet and **Desk Hostname**. Devices that enforce them, as current browsers and operating systems do, refuse it for other sites. The hub renews its 90-day certificate when under 30 days remain.
 
 1. Optional: in public DNS, add `desk.<domain> A <hub VPN address>`, and set **Desk Hostname** on VPN Network. The name works only through the tunnel. Changing it makes a new CA, which every device must trust again.
 2. Each engineer clicks **Download CA Certificate** on their VPN Device form and trusts the file. The form shows its SHA-256 fingerprint: check that the device shows the same one. The file is also at `https://<site>/corridor-desk-ca.crt` without sign-in, for a device that sees a certificate error after the CA changes.
@@ -53,12 +53,12 @@ Keep `/var/lib/corridor` on every host. Its revision watermark rejects stale dat
 | Revoke | Clear **Enabled** on the member, or disable the user or remove their VPN role. |
 | Watch | The VPN Server list shows each server's status, and **VPN Server Health** notifies managers in Desk when one turns Failed or Stale and when it recovers. The VPN Device list shows when each device last connected. |
 | Limit access | Create a VPN Access record per engineer and server, then turn on **Access Control**. Until then, every device reaches every server. |
-| Free an address | Delete a disabled member after the hub applies the change. |
-| Rotate a key | Device: **New Configuration**. Spoke: **New Enrollment**, then on the spoke run `sudo systemctl disable --now corridor-update.timer wg-quick@cor0`, remove `/etc/wireguard/cor0.conf` and `/etc/corridor/host.json`, and run the new command. Hub: change **WireGuard Public Key**, install the new key on `cor0`, and update `hub_public_key` on every spoke. |
+| Free an address | Delete the member. Its address is free once the hub applies the deletion. |
+| Rotate a key | Device: **New Configuration**. Spoke: **New Enrollment**, then on the spoke run `sudo systemctl disable --now corridor-update.timer wg-quick@cor0`, remove `/etc/wireguard/cor0.conf` and `/etc/corridor/host.json`, and run the new command. Hub: on the hub, make a key with `wg genkey`, put it in `/etc/wireguard/cor0.conf` and on `cor0` with `wg set cor0 private-key`, and set `public_key` in `/etc/corridor/host.json` to its `wg pubkey`. Then set **WireGuard Public Key** on the hub's VPN Server, update `hub_public_key` in `host.json` on every spoke, and ask engineers for **New Configuration**. |
 | Upgrade an agent | When a server shows **Outdated Agent**, run `sudo python3 /opt/corridor/host.py upgrade --config /etc/corridor/host.json` on it. On the hub, changed firewall rules reload, and member access pauses until the agent runs again, a few seconds. |
 | Rotate a host token | Change the host user's API secret and `token` in `host.json`. |
 
-Agent errors print only a stage. Read the details with `journalctl -u corridor-update`.
+Agent errors name the failed stage, and a detail only when it holds no secrets. Read them with `journalctl -u corridor-update`, then check that stage on the host.
 
 ## VPN-only Desk
 
@@ -68,7 +68,7 @@ Ask engineers to bookmark the entrance. On the public address they sign in again
 
 The app trusts `X-Real-IP`, which only nginx sets: Pilot from the verified client, the entrance from the WireGuard peer.
 
-If the VPN is down, run `ssh -L 8080:<hub VPN address>:80 <hub>` and open `http://localhost:8080`. If `cor0` is down, turn the switch off in `bench --site <site> console` on the hub:
+If the VPN is down and **HTTPS Entrance** is off, run `ssh -L 8080:<hub VPN address>:80 <hub>` and open `http://localhost:8080`. With **HTTPS Entrance** on, port 80 redirects to the hub's VPN address, so use the console instead. If `cor0` is down, turn the switch off in `bench --site <site> console` on the hub:
 
 ```python
 network = frappe.get_doc("VPN Network")

@@ -28,12 +28,12 @@ class VPNServerForm {
 		} else if (enrollment?.error) {
 			frm.set_intro(frappe.utils.escape_html(enrollment.error), "red");
 		} else if (enrollment) {
-			frm.set_intro(this.expiry(), "blue");
+			frm.set_intro(this.get_expiry_message(), "blue");
 			frm.add_custom_button(__("Enrollment Command"), () => this.show_enrollment());
 		} else if (frm.doc.enabled) {
 			this.show_next_step();
 		}
-		if (!frm.is_new() && frm.has_perm("write"))
+		if (!frm.is_new() && frm.has_perm("write") && !frm.doc.__onload?.is_hub)
 			frm.add_custom_button(__("New Enrollment"), () =>
 				frappe.confirm(
 					__("Remove {0}'s key and token, and open a new enrollment window?", [
@@ -48,7 +48,6 @@ class VPNServerForm {
 			);
 	}
 
-	// What a manager does about an enrolled host's problem, on the host itself.
 	show_next_step() {
 		const doc = this.frm.doc;
 		if (doc.status === "Failed")
@@ -78,7 +77,7 @@ class VPNServerForm {
 				{
 					fieldname: "command",
 					fieldtype: "HTML",
-					options: `<p>${this.expiry()}</p>
+					options: `<p>${this.get_expiry_message()}</p>
 						<pre class="small mb-0" style="white-space: pre-wrap; word-break: break-all"></pre>`,
 				},
 			],
@@ -90,7 +89,7 @@ class VPNServerForm {
 		dialog.show();
 	}
 
-	expiry() {
+	get_expiry_message() {
 		const expires = frappe.datetime.str_to_user(this.enrollment.expires);
 		return this.enrollment.hub
 			? __("The network has no hub yet, so this server enrolls as the hub. Run this as root on the machine that runs this site, before {0}. It works once.", [expires])

@@ -5,7 +5,7 @@ import frappe
 from frappe import _
 from frappe.query_builder import DocType
 
-from corridor.host import WireGuard
+from corridor.host import MAX_ACCESS_RULES, WireGuard
 
 if TYPE_CHECKING:
     from corridor.corridor.doctype.vpn_network.vpn_network import VPNNetwork
@@ -29,7 +29,7 @@ class Membership:
         names = [network.hub, name] if name and name != network.hub else None
         members = {}
         for doctype, role in MEMBER_ROLES.items():
-            for row in cls.query(doctype, role, names):
+            for row in cls.get_members(doctype, role, names):
                 members[row.name] = frappe._dict(row, doctype=doctype)
         hub = members.get(network.hub)
         if not hub:
@@ -37,13 +37,15 @@ class Membership:
         return cls(network, hub, dict(sorted(members.items())))
 
     @staticmethod
-    def query(doctype: str, role: str, names: list[str] | None) -> list[dict]:
+    def get_members(doctype: str, role: str, names: list[str] | None) -> list[dict]:
         member, user, has_role = DocType(doctype), DocType("User"), DocType("Has Role")
         owner = member[MEMBER_OWNERS[doctype]]
         owners_with_role = (
             frappe.qb.from_(has_role)
             .select(has_role.parent)
             .where((has_role.role == role) & (has_role.parenttype == "User"))
+            # The outer lock does not reach a subquery, which would read the transaction's older snapshot.
+            .for_update()
         )
         query = (
             frappe.qb.from_(member)
@@ -62,7 +64,7 @@ class Membership:
 
     def is_current(self, member) -> bool:
         """Match the applied state, not tunnel health."""
-        desired = WireGuard.digest(self.get_configuration(member))
+        desired = WireGuard.get_digest(self.get_configuration(member))
         return bool(
             member.apply_success
             and member.reported_digest == desired
@@ -110,6 +112,19 @@ class Membership:
             snapshot["https_entrance"] = True
         return snapshot
 
+    def validate_access_rules(self):
+        """The hub's agent refuses more, so it would keep its old configuration."""
+        rules = len(self.get_access()["rules"])
+        if rules > MAX_ACCESS_RULES:
+            frappe.throw(
+                _(
+                    "Access Control would need {0} rules on the hub, over the {1} it accepts. Each VPN Access "
+                    "grant adds a rule per device of its engineer. Remove grants or devices, or turn off "
+                    "Access Control."
+                ).format(rules, MAX_ACCESS_RULES),
+                title=_("Too Many Access Rules"),
+            )
+
     def get_access(self) -> dict:
         """Hub rules: servers reach each other, devices reach servers, and nothing opens a device.
         With access control on, a device reaches only the servers its owner is granted in VPN Access."""
@@ -120,7 +135,7 @@ class Membership:
         ]
         access = {
             "restricted": bool(self.network.access_control),
-            "services": [s.address for s in services],
+            "services": [service.address for service in services],
             "rules": [],
         }
         if not self.network.access_control:

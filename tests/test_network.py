@@ -86,8 +86,8 @@ class TopologyTests(unittest.TestCase):
     def test_member_removal_changes_only_hub_desired_state(self):
         remaining = [self.hub, self.spoke]
         for peer, changes in ((self.hub, True), (self.spoke, False)):
-            before = WireGuard.digest(self.configuration(peer))
-            after = WireGuard.digest(self.configuration(peer, remaining, revision=2))
+            before = WireGuard.get_digest(self.configuration(peer))
+            after = WireGuard.get_digest(self.configuration(peer, remaining, revision=2))
             self.assertEqual(before != after, changes)
         self.assertEqual(self.configuration(self.device, remaining)["peers"], [])
 
@@ -96,16 +96,16 @@ class TopologyTests(unittest.TestCase):
         for peer in (self.hub, self.spoke):
             peer.apply_success = 1
             peer.reported_revision = 1
-            peer.reported_digest = WireGuard.digest(self.configuration(peer))
+            peer.reported_digest = WireGuard.get_digest(self.configuration(peer))
         self.assertTrue(membership.is_current(self.spoke))
         self.assertFalse(membership.is_current(self.hub))
         self.hub.reported_revision = 2
         self.assertTrue(membership.is_current(self.hub))
 
     def test_hub_endpoint_change_invalidates_spokes(self):
-        before = WireGuard.digest(self.configuration(self.spoke))
+        before = WireGuard.get_digest(self.configuration(self.spoke))
         self.endpoint = "192.0.2.4:51820"
-        self.assertNotEqual(before, WireGuard.digest(self.configuration(self.spoke, revision=2)))
+        self.assertNotEqual(before, WireGuard.get_digest(self.configuration(self.spoke, revision=2)))
 
     def test_spoke_rejects_broad_routes_direct_peers_and_unpinned_hubs(self):
         mutations = [

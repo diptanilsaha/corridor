@@ -29,30 +29,37 @@ class VPNDeviceForm {
 	async before_save() {
 		const frm = this.frm;
 		if (!frm.doc.public_key) {
-			const keys = await VPNDeviceForm.generate_keys();
-			frm.vpn_private_key = keys.private_key;
-			frm.doc.public_key = keys.public_key;
+			// A disabled device gets no configuration, so its new private key would be lost.
+			if (!frm.doc.enabled) frappe.throw(__("Enable the device to make its keys, or enter its WireGuard public key."));
+			frm.vpn_keys = await VPNDeviceForm.generate_keys();
+			frm.doc.public_key = frm.vpn_keys.public_key;
 		}
-		frm.vpn_download = frm.is_new() || Boolean(frm.vpn_private_key);
+		// Keys from a failed save, or another device, do not match this public key.
+		if (frm.vpn_keys?.public_key !== frm.doc.public_key) frm.vpn_keys = null;
+		frm.vpn_download = frm.is_new() || Boolean(frm.vpn_keys);
 	}
 
 	after_save() {
 		const frm = this.frm;
-		if (frm.vpn_download) this.download_configuration(frm.vpn_private_key);
-		frm.vpn_private_key = null;
+		const keys = frm.vpn_keys;
+		frm.vpn_keys = null;
+		if (frm.vpn_download) this.download_configuration(keys?.private_key);
 		frm.vpn_download = false;
 	}
 
 	new_configuration() {
 		const frm = this.frm;
+		if (!frm.doc.enabled) {
+			frappe.msgprint(__("Enable the device first. A disabled device has no configuration to download."));
+			return;
+		}
 		frappe.confirm(
 			__("Make new keys for {0}? Its current configuration stops working once the hub applies the change.", [
 				frappe.utils.escape_html(frm.doc.label),
 			]),
 			async () => {
-				const keys = await VPNDeviceForm.generate_keys();
-				frm.vpn_private_key = keys.private_key;
-				await frm.set_value("public_key", keys.public_key);
+				frm.vpn_keys = await VPNDeviceForm.generate_keys();
+				await frm.set_value("public_key", frm.vpn_keys.public_key);
 				frm.save();
 			}
 		);
@@ -62,7 +69,7 @@ class VPNDeviceForm {
 		const frm = this.frm;
 		const snapshot = frm.doc.__onload?.configuration;
 		if (!snapshot?.peers.length) {
-			frappe.msgprint(__("This device is not active on the network yet, so there is no configuration to download."));
+			frappe.msgprint(__("No file was downloaded: this device is not active on the network. Once it is, use New Configuration."));
 			return;
 		}
 		const [hub] = snapshot.peers;
@@ -85,7 +92,10 @@ class VPNDeviceForm {
 		link.download = `${name}.conf`;
 		link.click();
 		setTimeout(() => URL.revokeObjectURL(link.href), 1000);
-		frappe.show_alert({ message: __("Import {0} into the WireGuard app.", [link.download]), indicator: "green" });
+		const message = private_key
+			? __("Import {0} into the WireGuard app.", [link.download])
+			: __("Replace the PrivateKey line in {0} with this device's private key, then import it into the WireGuard app.", [link.download]);
+		frappe.show_alert({ message, indicator: "green" });
 	}
 
 	download_ca() {

@@ -38,7 +38,7 @@ class TestVPNDevice(VPNTestCase):
 
     def test_administrator_devices_join_the_network(self):
         device = self.device(actor="Administrator")
-        self.assertIn(device.address, self.peers())
+        self.assertIn(device.address, self.get_peers())
 
     def test_keys_are_unique_across_servers_and_devices(self):
         device = self.device()
@@ -69,7 +69,7 @@ class TestVPNDevice(VPNTestCase):
             revision = self.revision()
             self.delete("VPN Device", device.name, actor=ENGINEER)
             self.assertEqual(self.revision(), revision + 1)
-            self.assertNotIn(device.address, self.peers())
+            self.assertNotIn(device.address, self.get_peers())
             self.assertNotEqual(self.device(key(4)).address, device.address)
             with self.assertRaises(frappe.ValidationError):
                 self.device(key(5))
@@ -89,8 +89,8 @@ class TestVPNDevice(VPNTestCase):
             "report",
             revision=before["revision"],
             success=True,
-            digest=WireGuard.digest(before),
-            agent=WireGuard.agent_digest(),
+            digest=WireGuard.get_digest(before),
+            agent=WireGuard.get_agent_digest(),
         )
         self.assertNotEqual(self.device(key(4)).address, device.address)
         self.report_hub()

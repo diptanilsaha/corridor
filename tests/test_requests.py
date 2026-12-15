@@ -13,6 +13,7 @@ import frappe
 import frappe.app
 import frappe.config
 from frappe.utils import add_to_date, now_datetime
+from frappe.utils.background_jobs import get_jobs
 from test_host import key
 from werkzeug.test import Client
 from werkzeug.wrappers import Response
@@ -28,6 +29,8 @@ from corridor.corridor.doctype.vpn_network.test_vpn_network import (
     VPNRequests,
 )
 from corridor.corridor.doctype.vpn_network.vpn_network import VPNNetwork
+from corridor.corridor.membership import Membership
+from corridor.corridor.request_check import RequestCheck
 from corridor.host import WireGuard
 
 SITES = os.environ.get("VPN_TEST_SITES_PATH")
@@ -38,9 +41,6 @@ SITE = os.environ.get("VPN_TEST_SITE")
 class MembershipTests(VPNRequests, unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        wakeup = patch.object(VPNNetwork, "wake_hub")
-        cls.wakeup = wakeup.start()
-        cls.addClassCleanup(wakeup.stop)
         frappe.init(SITE, sites_path=SITES)
         if not frappe.conf.get("corridor_test_site"):
             frappe.destroy()
@@ -63,6 +63,12 @@ class MembershipTests(VPNRequests, unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        # Frappe queues a Contact sync after User saves. Let the worker finish this site's jobs, or the next
+        # suite's User saves conflict with them.
+        for _ in range(60):
+            if not get_jobs(site=SITE)[SITE]:
+                break
+            time.sleep(1)
         frappe.destroy()
 
     def setUp(self):
@@ -84,7 +90,15 @@ class MembershipTests(VPNRequests, unittest.TestCase):
                 "vpn_only_desk": 0,
                 "onboarding_minutes": 30,
                 "guest_requests": "Log",
+                "retired_addresses": None,
+                "https_entrance": 0,
+                "desk_hostname": None,
+                "desk_https": 0,
+                "desk_served_name": None,
+                "desk_certificate_expires": None,
+                "desk_certificate_error": None,
                 "desk_ca_certificate": None,
+                "desk_ca_fingerprint": None,
             },
         )
         for email in (ENGINEER, OTHER, HUB, SPOKE):
@@ -96,7 +110,6 @@ class MembershipTests(VPNRequests, unittest.TestCase):
         self.save_network(subnet="100.100.64.0/24")
         self.hub = self.server(HUB, key(1))
         self.save_network(hub=self.hub.name, hub_endpoint="192.0.2.1:51820")
-        self.wakeup.reset_mock()
 
     def tearDown(self):
         frappe.db.rollback()
@@ -201,6 +214,10 @@ class MembershipTests(VPNRequests, unittest.TestCase):
         self.assertIn(f'href="{connected.replace("&", "&amp;")}"', body)
         refused = "Use the VPN to reach this site"  # what a signed-in user gets here, unlike a guest
         self.assertIn(refused, self.visit(sid, signed_in, public)[2])  # the page keeps the session
+        self.assertIn('href="/logout"', body)
+        body = self.visit(sid, "/use-vpn", public, **{"redirect-to": "other.example"})[2]
+        relative = "/use-vpn?" + urlencode({"redirect-to": "/desk", "connected": 1})
+        self.assertIn(f'href="{relative.replace("&", "&amp;")}"', body)  # not a path here: Desk instead
 
         for minutes in (-10, -1):  # a connected device handshakes about every 2 minutes
             frappe.db.set_value(
@@ -223,6 +240,98 @@ class MembershipTests(VPNRequests, unittest.TestCase):
         status, location, _, _ = self.visit(sid, "/use-vpn", public, **query)
         self.assertEqual(status, 302)
         self.assertIn("redirect-to=%2Fdesk", location)
+
+        # Limited staff can always sign out off the VPN: the page posts to logout.
+        sid = self.visit(None, key_path, vpn, key=self.login_key(MANAGER))[3]
+        self.assertEqual(self.visit(sid, "/logout", public)[0], 200)
+        with self.http() as client:
+            client.set_cookie("sid", sid)
+            with client.post("/api/method/logout", headers=public) as response:
+                self.assertEqual(response.status_code, 200)
+        self.assertNotIn(sid, self.session_ids(MANAGER))
+
+    def test_vpn_only_desk_signs_staff_out_once_its_save_commits(self):
+        """Their sessions may belong to the public domain, where realtime still accepts them."""
+        for user in (MANAGER, ENGINEER, HUB):
+            self.add_session(user)
+        frappe.db.commit()  # HTTP requests use other connections  # nosemgrep
+
+        def fail_after_saving():
+            frappe.get_doc("VPN Network").update({"vpn_only_desk": 1}).save()
+            raise RuntimeError("a later step fails")
+
+        with self.assertRaises(RuntimeError):
+            self.act("Administrator", fail_after_saving)
+        frappe.db.rollback()
+        self.assertEqual(frappe.db.get_single_value("VPN Network", "vpn_only_desk"), 0)
+        self.assertEqual(self.session_users(), {MANAGER, ENGINEER, HUB})
+
+        self.save_network(actor="Administrator", vpn_only_desk=1)
+        # The engineer is not limited until the onboarding window ends, and host users never are.
+        self.assertEqual(self.session_users(), {ENGINEER, HUB})
+
+    def test_sessions_from_the_onboarding_window_end_with_it(self):
+        """Realtime accepts any session, so one from the public domain must not outlive the window."""
+        self.save_network(actor="Administrator", vpn_only_desk=1, onboarding_minutes=30)
+        device = self.device()
+        during, after = self.add_session(ENGINEER, minutes_ago=35), self.add_session(ENGINEER, minutes_ago=5)
+        frappe.db.commit()  # delete_session commits too  # nosemgrep
+
+        def end_sessions():
+            RequestCheck(frappe.get_doc("VPN Network")).end_onboarding_sessions()
+
+        self.act("Administrator", end_sessions)
+        self.assertEqual(self.session_ids(ENGINEER), {during, after})  # the window has not ended yet
+        frappe.db.set_value("VPN Device", device.name, "creation", add_to_date(now_datetime(), minutes=-40))
+        frappe.db.commit()  # nosemgrep
+        self.act("Administrator", end_sessions)
+        self.assertEqual(self.session_ids(ENGINEER), {after})
+
+    @staticmethod
+    def add_session(user, minutes_ago=0):
+        sid = frappe.generate_hash()
+        sessions = frappe.qb.DocType("Sessions")
+        data = frappe.as_json({"creation": str(add_to_date(now_datetime(), minutes=-minutes_ago))})
+        frappe.qb.into(sessions).columns(
+            sessions.sid, sessions.user, sessions.sessiondata, sessions.lastupdate, sessions.status
+        ).insert(sid, user, data, now_datetime(), "Active").run()
+        return sid
+
+    @staticmethod
+    def session_users():
+        frappe.db.rollback()
+        sessions = frappe.qb.DocType("Sessions")
+        users = frappe.qb.from_(sessions).select(sessions.user).run(pluck=True)
+        return set(users) & {MANAGER, ENGINEER, HUB}
+
+    @staticmethod
+    def session_ids(user):
+        frappe.db.rollback()
+        sessions = frappe.qb.DocType("Sessions")
+        return set(
+            frappe.qb.from_(sessions).select(sessions.sid).where(sessions.user == user).run(pluck=True)
+        )
+
+    def test_membership_sees_a_role_removed_after_its_transaction_began(self):
+        """MariaDB keeps a transaction's first snapshot for plain reads, even after the network lock."""
+        device = self.device()
+        frappe.db.rollback()
+        roles = {"parenttype": "User", "parent": ENGINEER, "role": "VPN Engineer"}
+        self.assertTrue(frappe.db.get_value("Has Role", roles))  # this read fixes the snapshot
+
+        def revoke():
+            frappe.init(SITE, sites_path=SITES)
+            frappe.connect()
+            try:
+                self.update("User", ENGINEER, actor="Administrator", roles=[])
+            finally:
+                frappe.destroy()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(revoke).result(timeout=30)
+        self.assertTrue(frappe.db.get_value("Has Role", roles))  # still the old snapshot
+        members = Membership.load(VPNNetwork.load_locked()).members
+        self.assertNotIn(device.name, members)
 
     @staticmethod
     def login_key(user):
@@ -438,8 +547,8 @@ class MembershipTests(VPNRequests, unittest.TestCase):
                 args={
                     "revision": snapshot["revision"],
                     "success": True,
-                    "digest": WireGuard.digest(snapshot),
-                    "agent": WireGuard.agent_digest(),
+                    "digest": WireGuard.get_digest(snapshot),
+                    "agent": WireGuard.get_agent_digest(),
                 },
             )
             with client.post(path, json=payload, headers=headers) as response:

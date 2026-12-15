@@ -37,7 +37,7 @@ Engineer devices --WireGuard--> Hub --WireGuard--> Servers (Central, Atlas, Carg
 | VPN Engineer | Manage their own devices |
 | VPN Host | Fetch its server's configuration and report, through the `agent` right on its VPN Server. One user per server |
 
-The hub allows servers to reach each other and devices to reach servers. Nothing opens a connection to a device. With **Access Control** on, a device reaches only the servers granted in VPN Access. The network holds one hub and up to 10,000 other members.
+The hub allows servers to reach each other and devices to reach servers. Nothing opens a connection to a device. With **Access Control** on, a device reaches only the servers granted in VPN Access. The network holds one hub and up to 10,000 other members. With **Access Control** on, the hub holds up to 1,000 rules, and each grant adds a rule per device of its engineer. Every forwarded packet checks the rules in order, so more would slow the hub. Desk refuses a change that adds rules past it. Removing grants or devices always works.
 
 ## Install
 

@@ -4,13 +4,13 @@ Read [README.md](README.md) first.
 
 ## Code
 
-- Put behavior on the DocType controllers. Expose it with `@frappe.whitelist` on class methods. Nothing outside Desk and the host agent calls the API, so do not add `api.py` or other module-level endpoints.
+- Put behavior on the DocType controllers. Expose it with `@frappe.whitelist` on class methods. Nothing outside Desk and the host agent calls the API, so do not add `api.py` or other module-level endpoints. The exception is `login_via_key` in `request_check.py`: Frappe overrides a method only with a module function, so keep it a thin adapter.
 - Use classes that map to the domain. Do not spread related functions across files. Add a file only when it has a separate job, such as `host.py`, which runs alone on each host.
 - `host.py` uses only the standard library. Do not import Frappe or other app modules there.
 - Keep the code short and clear. Do not add helpers, wrappers or fallbacks without a real need.
 - Reuse existing patterns and keep one owner for mutable state. Delete before adding.
 - Keep permissions, validation, synchronization and cleanup when simplifying. Fail near the cause; retry only safe operations.
-- Lock the network before reading or changing membership: `VPNNetwork.load_locked()`, then the member. Do not commit by hand; a conflicting change fails with `QueryDeadlockError` and can be retried.
+- Lock the network before reading or changing membership: `VPNNetwork.load_locked()`, then the member. Frappe locks a saved or deleted document's row before its hooks run, so such a change can deadlock with a hub report. Do not commit by hand; a conflicting change fails with `QueryDeadlockError` and can be retried.
 - After the lock, read with `for_update`. Pilot turns MariaDB snapshot isolation off, so a plain read can return data from before the lock.
 - Use Frappe APIs and hooks over our own mechanisms, and the query builder instead of raw SQL.
 - Keep comments and docstrings short. Do not put comments or docstrings at the top of a file.

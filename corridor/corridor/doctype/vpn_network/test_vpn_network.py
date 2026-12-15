@@ -12,9 +12,8 @@ from frappe.utils import add_days, add_to_date, now_datetime, today
 from werkzeug.wrappers import Request
 
 from corridor.corridor.desk_entrance import DeskEntrance
-from corridor.corridor.doctype.vpn_network.vpn_network import VPNNetwork
+from corridor.corridor.doctype.vpn_network.vpn_network import VPNNetwork, refresh_statuses
 from corridor.corridor.membership import Membership
-from corridor.corridor.request_check import RequestCheck
 from corridor.corridor.telemetry import Telemetry, send_telemetry
 from corridor.host import Host, WireGuard
 
@@ -89,8 +88,8 @@ class VPNRequests:
             "report",
             revision=snapshot["revision"],
             success=True,
-            digest=WireGuard.digest(snapshot),
-            agent=WireGuard.agent_digest(),
+            digest=WireGuard.get_digest(snapshot),
+            agent=WireGuard.get_agent_digest(),
             **extra,
         )
 
@@ -188,7 +187,7 @@ class VPNTestCase(VPNRequests, IntegrationTestCase):
 
         return self.act(actor, load)
 
-    def peers(self):
+    def get_peers(self):
         return [peer["address"] for peer in self.hub_configuration()["peers"]]
 
 
@@ -264,10 +263,9 @@ class TestVPNNetwork(VPNTestCase):
         self.assertEqual(result["mail"], {})  # nothing queued: Frappe's own send is patched out
         queue(sent, "Sent")
         queue(failed, "Error", "Traceback (most recent call last):\nSMTPAuthenticationError: bad login")
-        pending = {
-            row["email"]: row
-            for row in self.call(MANAGER, "VPN Network", "VPN Network", "get_invitations", http_method="GET")
-        }
+        listed = self.call(MANAGER, "VPN Network", "VPN Network", "get_invitations", http_method="GET")
+        pending = {row["email"]: row for row in listed["invitations"]}
+        self.assertEqual(listed["total"], len(pending))
         self.assertEqual(pending[sent]["mail"], "Sent")
         self.assertEqual(
             (pending[failed]["mail"], pending[failed]["mail_error"]),
@@ -393,22 +391,31 @@ class TestVPNNetwork(VPNTestCase):
         self.assertEqual(desk().get_url(), f"http://{self.hub.address}")
         entrance(name="desk.example.test", days=-1)
         self.assertEqual(desk().get_url(), f"http://{self.hub.address}")
+        self.assertIn("expired", desk().certificate_problem)
         entrance(name="desk.example.test")
         self.save_network(https_entrance=0)
         self.assertEqual(desk().get_url(), f"http://{self.hub.address}")
 
         # The form cannot set what the hub reports.
-        self.save_network(desk_served_name="forged.example.test", desk_ca_fingerprint="forged")
+        self.save_network(
+            desk_served_name="forged.example.test",
+            desk_ca_fingerprint="forged",
+            desk_certificate_error="forged",
+            desk_certificate_expires=add_days(today(), 900),
+        )
         self.assertEqual(network().desk_served_name, "desk.example.test")
         self.assertEqual(network().desk_ca_fingerprint, fingerprint)
+        self.assertIsNone(network().desk_certificate_error)
+        self.assertEqual(str(network().desk_certificate_expires), add_days(today(), 60))
 
-        valid = {"https": True, "name": None, "expires": None, "error": None}
+        valid = {"https": True, "name": None, "expires": add_days(today(), 60), "error": None}
         valid.update(ca_certificate=ca, ca_fingerprint=fingerprint)
         for actor, name, value in (
             (SPOKE, atlas.name, valid),
             (HUB, self.hub.name, {**valid, "name": "100.100.0.1"}),
             (HUB, self.hub.name, {**valid, "name": "Desk.example.test"}),
             (HUB, self.hub.name, {**valid, "expires": "20270101"}),
+            (HUB, self.hub.name, {**valid, "expires": None}),
             (HUB, self.hub.name, {**valid, "error": 1}),
             (HUB, self.hub.name, {**valid, "https": 1}),
             (HUB, self.hub.name, {**valid, "ca_fingerprint": "0" * 64}),
@@ -424,7 +431,7 @@ class TestVPNNetwork(VPNTestCase):
                     "report",
                     revision=self.revision(),
                     success=False,
-                    agent=WireGuard.agent_digest(),
+                    agent=WireGuard.get_agent_digest(),
                     entrance=value,
                 )
 
@@ -452,7 +459,13 @@ class TestVPNNetwork(VPNTestCase):
         self.assertLess(abs((first - now_datetime()).total_seconds()), 5)
         self.assertIsNone(frappe.db.get_value("VPN Server", atlas.name, "last_handshake"))
         self.assertEqual(report(now + 30), first)
-        self.assertGreater(report(now + 120), first)
+        latest = report(now + 120)
+        self.assertGreater(latest, first)
+        self.assertEqual(report(now - 240), latest)  # an older report never moves it back
+        self.update("VPN Device", device.name, actor=ENGINEER, label="work laptop")
+        self.assertEqual(frappe.db.get_value("VPN Device", device.name, "last_handshake"), latest)
+        self.update("VPN Device", device.name, actor=ENGINEER, public_key=key(4))
+        self.assertIsNone(frappe.db.get_value("VPN Device", device.name, "last_handshake"))
         for actor, name, extra in (
             (SPOKE, atlas.name, {"handshakes": {key(3): now}}),
             (SPOKE, atlas.name, {"wake": True}),
@@ -467,7 +480,7 @@ class TestVPNNetwork(VPNTestCase):
                     "report",
                     revision=self.revision(),
                     success=False,
-                    agent=WireGuard.agent_digest(),
+                    agent=WireGuard.get_agent_digest(),
                     **extra,
                 )
 
@@ -494,9 +507,9 @@ class TestVPNNetwork(VPNTestCase):
                 for text in ("", '[telemetry]\nendpoint = "https://d.test"\ntoken = "p"\nenabled = false\n'):
                     config.write_text(text)
                     with self.subTest(text=text), self.assertRaises(frappe.ValidationError):
-                        Telemetry(network).credential()
+                        Telemetry(network).get_credential()
                 config.write_text('[telemetry]\nendpoint = "https://d.test"\ntoken = "p"\n')
-                self.assertEqual(Telemetry(network).credential(), ("https://d.test", "p"))
+                self.assertEqual(Telemetry(network).get_credential(), ("https://d.test", "p"))
 
     def test_telemetry_sends_counts_from_the_hub(self):
         self.device()
@@ -611,7 +624,7 @@ class TestVPNNetwork(VPNTestCase):
         frappe.set_user("Administrator")
         network = VPNNetwork.load_locked()
         full = Membership.load(network).get_configuration(service)
-        with patch.object(Membership, "query", wraps=Membership.query) as query:
+        with patch.object(Membership, "get_members", wraps=Membership.get_members) as query:
             membership = Membership.load(network, service.name)
         self.assertEqual(set(membership.members), {self.hub.name, service.name})
         self.assertTrue(all(call.args[2] == [self.hub.name, service.name] for call in query.call_args_list))
@@ -626,7 +639,7 @@ class TestVPNNetwork(VPNTestCase):
             watermark = Path(directory) / "revision.json"
             Host.accept_revision(watermark, highest_observed_revision, "previous-state")
             with self.assertRaises(ValueError):
-                Host.accept_revision(watermark, snapshot["revision"], WireGuard.digest(snapshot))
+                Host.accept_revision(watermark, snapshot["revision"], WireGuard.get_digest(snapshot))
 
             def recover():
                 network = VPNNetwork.load_locked()
@@ -636,9 +649,9 @@ class TestVPNNetwork(VPNTestCase):
             self.act("Administrator", recover)
             recovered = self.hub_configuration()
             self.assertEqual(recovered["revision"], highest_observed_revision + 1)
-            Host.accept_revision(watermark, recovered["revision"], WireGuard.digest(recovered))
+            Host.accept_revision(watermark, recovered["revision"], WireGuard.get_digest(recovered))
             with self.assertRaises(ValueError):
-                Host.accept_revision(watermark, snapshot["revision"], WireGuard.digest(snapshot))
+                Host.accept_revision(watermark, snapshot["revision"], WireGuard.get_digest(snapshot))
         self.report_hub()
         self.assertEqual(self.hub_status(), "Current")
 
@@ -654,52 +667,58 @@ class TestVPNNetwork(VPNTestCase):
                     "report",
                     revision=value,
                     success=False,
-                    agent=WireGuard.agent_digest(),
+                    agent=WireGuard.get_agent_digest(),
                 )
         self.assertEqual(self.hub_status(), "Current")
 
-    def test_vpn_only_desk_signs_out_staff_when_turned_on(self):
-        """Their sessions may belong to the public domain, where realtime still accepts them."""
+    def test_vpn_only_desk_signs_staff_out_only_after_its_save_commits(self):
+        """Frappe commits after each deleted session, so signing out inside the save would commit it."""
         sessions = frappe.qb.DocType("Sessions")
         columns = (sessions.sid, sessions.user, sessions.sessiondata, sessions.lastupdate, sessions.status)
-        for user in (MANAGER, ENGINEER, HUB):
-            row = (frappe.generate_hash(), user, "{}", now_datetime(), "Active")
-            frappe.qb.into(sessions).columns(*columns).insert(*row).run()
-        self.save_network(actor="Administrator", vpn_only_desk=1)
-        users = frappe.qb.from_(sessions).select(sessions.user).run(pluck=True)
-        self.assertNotIn(MANAGER, users)
-        self.assertIn(ENGINEER, users)  # not limited until the onboarding window ends
-        self.assertIn(HUB, users)
+        frappe.qb.into(sessions).columns(*columns).insert(
+            frappe.generate_hash(), MANAGER, "{}", now_datetime(), "Active"
+        ).run()
+        with patch("frappe.sessions.delete_session") as deleted:
+            self.save_network(actor="Administrator", vpn_only_desk=1)
+        deleted.assert_not_called()
 
-    def test_sessions_from_the_onboarding_window_end_with_it(self):
-        """Realtime accepts any session, so one from the public domain must not outlive the window."""
-        self.save_network(actor="Administrator", vpn_only_desk=1, onboarding_minutes=30)
-        device = self.device()
-        sessions = frappe.qb.DocType("Sessions")
-        columns = (sessions.sid, sessions.user, sessions.sessiondata, sessions.lastupdate, sessions.status)
+    def test_access_rules_stay_within_what_the_hub_accepts(self):
+        """Each grant adds a rule per device of its engineer. A change that adds rules past the agent's
+        limit is refused; any other works, so a network over it can shrink."""
+        atlas = self.server(SPOKE, key(2), label="atlas")
+        device, spare = self.device(), self.device(key(4))
+        grant = self.grant(atlas.name)
+        self.save_network(access_control=1)
+        self.assertEqual(len(self.hub_configuration()["access"]["rules"]), 2)
+        over_limit = patch("corridor.corridor.membership.MAX_ACCESS_RULES", 0)
+        refused = "over the 0 it accepts"
+        role = [{"role": ROLES[ENGINEER]}]
+        with over_limit:
+            self.update("VPN Access", grant.name, ports="22")
+            self.act("Administrator", refresh_statuses)
+            self.update("VPN Device", device.name, actor=ENGINEER, enabled=0)
+            for adds_rules in (
+                lambda: self.device(key(5)),
+                lambda: self.update("VPN Device", device.name, actor=ENGINEER, enabled=1),
+            ):
+                with self.assertRaisesRegex(frappe.ValidationError, refused):
+                    adds_rules()
+            self.update("User", ENGINEER, actor="Administrator", roles=[])
+            with self.assertRaisesRegex(frappe.ValidationError, refused):
+                self.update("User", ENGINEER, actor="Administrator", roles=role)
+        self.update("User", ENGINEER, actor="Administrator", roles=role)
+        with over_limit:
+            self.save_network(access_control=0)
+            with self.assertRaisesRegex(frappe.ValidationError, refused):
+                self.save_network(access_control=1)
+            self.delete("VPN Device", spare.name, actor=ENGINEER)
 
-        def session(minutes_ago):
-            sid = frappe.generate_hash()
-            data = frappe.as_json({"creation": str(add_to_date(now_datetime(), minutes=-minutes_ago))})
-            frappe.qb.into(sessions).columns(*columns).insert(
-                sid, ENGINEER, data, now_datetime(), "Active"
-            ).run()
-            return sid
-
-        during, after = session(35), session(5)
-        network = frappe.get_doc("VPN Network")
-        RequestCheck(network).end_onboarding_sessions()
-        self.assertEqual(self.session_ids(), {during, after})  # the window has not ended yet
-        frappe.db.set_value("VPN Device", device.name, "creation", add_to_date(now_datetime(), minutes=-40))
-        RequestCheck(network).end_onboarding_sessions()
-        self.assertEqual(self.session_ids(), {after})
-
-    @staticmethod
-    def session_ids():
-        sessions = frappe.qb.DocType("Sessions")
-        return set(
-            frappe.qb.from_(sessions).select(sessions.sid).where(sessions.user == ENGINEER).run(pluck=True)
-        )
+    def test_the_hub_offers_no_new_enrollment(self):
+        atlas = self.server(SPOKE, key(2), label="atlas")
+        for name, is_hub in ((self.hub.name, True), (atlas.name, False)):
+            doc = self.act(MANAGER, lambda name=name: frappe.get_doc("VPN Server", name))
+            doc.run_method("onload")
+            self.assertIs(doc.get_onload().get("is_hub"), is_hub)
 
     def test_desktop_entry_is_scoped_to_vpn_desk_roles(self):
         from frappe.apps import get_apps
@@ -753,8 +772,8 @@ class TestVPNNetwork(VPNTestCase):
         self.assertEqual(self.hub_configuration(), snapshot)
         with tempfile.TemporaryDirectory() as directory:
             watermark = Path(directory) / "revision.json"
-            Host.accept_revision(watermark, first["revision"], WireGuard.digest(first))
-            Host.accept_revision(watermark, snapshot["revision"], WireGuard.digest(snapshot))
+            Host.accept_revision(watermark, first["revision"], WireGuard.get_digest(first))
+            Host.accept_revision(watermark, snapshot["revision"], WireGuard.get_digest(snapshot))
 
     def test_status_follows_reports_and_notifies_managers_of_problems(self):
         service = self.server(SPOKE, key(2))
@@ -805,7 +824,7 @@ class TestVPNNetwork(VPNTestCase):
                 "report",
                 revision=self.revision(),
                 success=False,
-                agent=WireGuard.agent_digest(),
+                agent=WireGuard.get_agent_digest(),
             )
             self.assertEqual(statuses()[self.hub.name], "Failed")
             self.assertEqual(

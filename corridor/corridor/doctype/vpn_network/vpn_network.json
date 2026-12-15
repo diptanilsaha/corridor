@@ -84,7 +84,7 @@
       "fieldtype": "Int",
       "default": "5",
       "non_negative": 1,
-      "description": "A server that has not reported for this long is Stale, and managers are notified. At least 2."
+      "description": "A server that has not reported for this long is Stale, and managers are notified. At least 2. Empty or 0 uses 5."
     },
     {
       "fieldname": "access_control",
@@ -96,7 +96,7 @@
       "fieldname": "vpn_only_desk",
       "label": "VPN-Only Desk",
       "fieldtype": "Check",
-      "description": "Staff reach this site only at the hub's VPN address. See VPN-only Desk in the host guide."
+      "description": "Staff reach this site only through the VPN Desk entrance: the Desk Hostname or the hub's VPN address. See VPN-only Desk in the host guide."
     },
     {
       "fieldname": "onboarding_minutes",

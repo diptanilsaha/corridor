@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 
 import corridor.host as agent
 from corridor.host import (
+    MAX_ACCESS_RULES,
     NFT,
     PEERS_PER_SET,
     WG,
@@ -106,6 +107,7 @@ class UpdateTests(unittest.TestCase):
             lambda d: d.update(access=dict(ACCESS, rules=[dict(ACCESS["rules"][0], ports="22; drop")])),
             lambda d: d.update(access=dict(ACCESS, rules=[dict(ACCESS["rules"][0], ports="22,22")])),
             lambda d: d.update(access=dict(ACCESS, rules=[dict(ACCESS["rules"][0], source="100.100.65.3")])),
+            lambda d: d.update(access=dict(ACCESS, rules=ACCESS["rules"] * (MAX_ACCESS_RULES + 1))),
             lambda d: d.update(desk_hostname="100.100.64.1"),
             lambda d: d.update(desk_name="desk.example.test"),
             lambda d: d.update(https_entrance=False),
@@ -182,7 +184,8 @@ class UpdateTests(unittest.TestCase):
     def test_port_lists_are_merged_and_bounded(self):
         self.assertEqual(WireGuard.parse_ports(""), "")
         self.assertEqual(WireGuard.parse_ports(" 443, 22,8003-8010,8000-8005,23"), "22-23,443,8000-8010")
-        for ports in ("0", "65536", "22-21", "ssh", "22;", None):
+        self.assertEqual(WireGuard.parse_ports("  "), "")  # only an empty value means all ports
+        for ports in ("0", "65536", "22-21", "ssh", "22;", None, ", ,", "22-", "22,,443", "22,"):
             with self.subTest(ports=ports), self.assertRaises((TypeError, ValueError)):
                 WireGuard.parse_ports(ports)
 
@@ -222,7 +225,7 @@ class UpdateTests(unittest.TestCase):
 
     def test_handshakes_are_read_per_peer(self):
         with patch.object(WireGuard, "show", return_value=f"{key(2)}\t1700000000\n{key(3)}\t0") as show:
-            self.assertEqual(self.host.wireguard.handshakes(), {key(2): 1700000000, key(3): 0})
+            self.assertEqual(self.host.wireguard.get_handshakes(), {key(2): 1700000000, key(3): 0})
         show.assert_called_once_with("latest-handshakes")
 
     def test_reports_carry_the_agent_digest(self):
@@ -294,7 +297,7 @@ class UpdateTests(unittest.TestCase):
             patch.object(ControlPlane, "get_configuration", return_value=snapshot),
             patch.object(ControlPlane, "report", side_effect=report) as reported,
             patch.object(Host, "apply", side_effect=apply) as applied,
-            patch.object(Host, "read_handshakes", return_value={key(2): 1700000000}),
+            patch.object(Host, "get_latest_handshakes", return_value={key(2): 1700000000}),
         ):
             try:
                 self.host.update(self.state)
@@ -352,7 +355,7 @@ class UpdateTests(unittest.TestCase):
             self.update(report=OSError("report unreachable"))
         self.applied.assert_called_once_with(SNAPSHOT)
         self.reported.assert_called_once_with(
-            3, WireGuard.digest(SNAPSHOT), handshakes={key(2): 1700000000}, wake=False, entrance=None
+            3, WireGuard.get_digest(SNAPSHOT), handshakes={key(2): 1700000000}, wake=False, entrance=None
         )
 
     def test_spokes_report_a_ping_to_the_hub(self):
@@ -390,19 +393,19 @@ class UpdateTests(unittest.TestCase):
             with self.subTest(ping=ping), patch.object(Host, "ping", side_effect=[ping]) as probe:
                 self.update(snapshot)
             probe.assert_called_once_with("100.100.64.1")
-            self.reported.assert_called_once_with(3, WireGuard.digest(snapshot), hub_ping=sent)
+            self.reported.assert_called_once_with(3, WireGuard.get_digest(snapshot), hub_ping=sent)
 
     def test_a_wake_during_a_run_runs_it_again(self):
         """systemd drops a wake that comes while the agent runs."""
         # Each run reads the wake file before, in its report, and after: it changed during the first.
         wakes = iter([1, 1, 2, 2, 2, 2])
-        with patch.object(Host, "woken", side_effect=lambda: next(wakes)):
+        with patch.object(Host, "get_wake_time", side_effect=lambda: next(wakes)):
             self.update()
         self.assertEqual(self.applied.call_count, 2)
 
     def test_handshakes_never_stop_the_report(self):
-        with patch.object(WireGuard, "handshakes", side_effect=OSError("wg failed")):
-            self.assertIsNone(self.host.read_handshakes())
+        with patch.object(WireGuard, "get_handshakes", side_effect=OSError("wg failed")):
+            self.assertIsNone(self.host.get_latest_handshakes())
 
     def test_https_only_and_no_redirects(self):
         for url in (
@@ -640,7 +643,7 @@ class InstallerTests(unittest.TestCase):
         response = {k: v for k, v in self.response.items() if k != "hub_public_key"}
         with (
             patch.object(ControlPlane, "enroll", return_value=response) as enroll,
-            patch.object(Installer, "public_addresses", return_value=["203.0.113.10"]),
+            patch.object(Installer, "get_public_addresses", return_value=["203.0.113.10"]),
         ):
             Installer().enroll("http://127.0.0.1:8000", "hub-1", "key:once", wake=wake, site="vpn.example")
         enroll.assert_called_once_with(key(5), hub=True, addresses=["203.0.113.10"])
@@ -793,7 +796,7 @@ class InstallerTests(unittest.TestCase):
 
         with patch.object(WireGuard, "execute", execute):
             # fd00::1 is private; documentation addresses such as 203.0.113.10 are not global either.
-            self.assertEqual(Installer().public_addresses(), ["9.9.9.9"])
+            self.assertEqual(Installer().get_public_addresses(), ["9.9.9.9"])
 
     def test_a_wake_file_must_be_a_plain_absolute_path(self):
         for wake in ("relative/wake", "/a/../etc/wake", "/a b/wake", "/a\nExecStart=/bin/sh", "/a/%h"):
@@ -904,6 +907,61 @@ class InstallerTests(unittest.TestCase):
             served["error"], "Could not make the hub's certificate: req: Can't open \"ca.key\" for writing"
         )
         self.assertNotIn("443", self.entrance.read_text())
+
+    @unittest.skipUnless(OPENSSL, "needs openssl")
+    def test_damaged_entrance_records_stop_it_keep_the_ca_and_reach_desk(self):
+        served = self.serve("desk.example.test")
+        ca = self.root / "state" / "ca"
+        for path in (ca / "ca.json", self.root / "state" / "desk.json"):
+            with self.subTest(path=path.name):
+                saved = path.read_text()
+                path.write_text('{"name": "desk.exa')
+                with self.assertRaises(agent.MissingRequirement):
+                    Entrance(self.hub_config(subnet="100.100.64.0/24"), self.root / "state").serve()
+                reported = Entrance.get_served(self.root / "state")
+                self.assertEqual(reported, {**served, "error": f"Could not read {path}. Fix or remove it."})
+                path.write_text(saved)
+        self.assertEqual(self.serve("desk.example.test")["ca_fingerprint"], served["ca_fingerprint"])
+        (self.root / "state" / "entrance.json").write_text("{")
+        self.assertIsNone(Entrance.get_served(self.root / "state"))  # the report still goes out
+        (ca / "ca.json").unlink()  # a missing record is a first run
+        self.assertNotEqual(self.serve("desk.example.test")["ca_fingerprint"], served["ca_fingerprint"])
+
+    @unittest.skipUnless(OPENSSL, "needs openssl")
+    def test_a_failed_renewal_keeps_the_working_pair(self):
+        self.serve(None, https=True)
+        ca = self.root / "state" / "ca"
+        pair = (ca / "desk.key").read_bytes(), (ca / "desk.crt").read_bytes()
+
+        def key_then_failure(_, *command, **kwargs):
+            result = execute(_, *command, **kwargs)
+            if command[:2] == ("openssl", "req"):  # it wrote the key, then failed on the certificate
+                Path(command[command.index("-out") + 1]).unlink()
+                raise subprocess.CalledProcessError(1, command, stderr="req: interrupted\n")
+            return result
+
+        execute = WireGuard.execute
+        with patch.object(WireGuard, "execute", key_then_failure), patch.object(agent, "RENEW_DAYS", 91):
+            served = self.serve(None, https=True)
+        self.assertIn("interrupted", served["error"])
+        self.assertEqual(((ca / "desk.key").read_bytes(), (ca / "desk.crt").read_bytes()), pair)
+
+    def test_the_entrance_reports_a_failed_nginx_reload(self):
+        def reload_fails(_, *command, **kwargs):
+            if command[:2] == ("/usr/bin/systemctl", "reload"):
+                raise subprocess.CalledProcessError(1, command, stderr="Job for nginx.service failed.\n")
+            return execute(_, *command, **kwargs)
+
+        execute = WireGuard.execute
+        with (
+            patch.object(WireGuard, "execute", reload_fails),
+            self.assertRaises(subprocess.CalledProcessError),
+        ):
+            self.serve(None)
+        self.assertEqual(
+            Entrance.get_served(self.root / "state")["error"],
+            "Could not reload nginx: Job for nginx.service failed.",
+        )
 
     def test_the_entrance_reports_an_nginx_rejection(self):
         self.nginx_test = 1

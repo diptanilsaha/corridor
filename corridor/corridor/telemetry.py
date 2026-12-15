@@ -9,8 +9,8 @@ from frappe.query_builder import DocType
 from frappe.query_builder.functions import Count, Max, Sum
 from frappe.utils import add_to_date, cint, get_bench_path, now_datetime
 
-# The hub reports handshakes at least once a minute, and an active peer handshakes every 2 minutes.
-CONNECTED_SECONDS = 240
+from corridor.corridor.request_check import CONNECTED_MINUTES
+
 KINDS = {"VPN Server": "server", "VPN Device": "device"}
 
 
@@ -23,7 +23,7 @@ class Telemetry:
         self.now = datetime.now(UTC)
         self.rows = []
 
-    def credential(self) -> tuple[str, str]:
+    def get_credential(self) -> tuple[str, str]:
         if self.network.telemetry == "Pilot":
             path = Path(get_bench_path()).parent / "common_config.toml"
             config = tomllib.loads(path.read_text()).get("telemetry", {}) if path.exists() else {}
@@ -44,15 +44,15 @@ class Telemetry:
             cls(network).send()
 
     def send(self):
-        endpoint, token = self.credential()
+        endpoint, token = self.get_credential()
         make_post_request(
             f"{endpoint}/v1/ingest",
             headers={"Authorization": f"Bearer {token}"},
-            json={"samples": self.samples()},
+            json={"samples": self.get_samples()},
             timeout=10,
         )
 
-    def samples(self) -> list[dict]:
+    def get_samples(self) -> list[dict]:
         """Counts only: no series per server or device."""
         self.add_peers()
         self.add_traffic(frappe.conf.get("corridor_interface"))
@@ -66,12 +66,11 @@ class Telemetry:
     def add_peers(self):
         """Enabled members by kind, and those whose latest handshake, as the hub last reported it, is
         recent. Spokes keep their tunnel alive, so a spoke without a recent handshake is disconnected."""
-        deadline = add_to_date(now_datetime(), seconds=-CONNECTED_SECONDS)
+        deadline = add_to_date(now_datetime(), minutes=-CONNECTED_MINUTES)
         for doctype, kind in KINDS.items():
             filters = {"enabled": 1, "public_key": ("is", "set"), "name": ("!=", self.network.hub)}
-            seen = frappe.get_all(doctype, filters=filters, pluck="last_handshake")
-            self.add("corridor_peers", len(seen), kind=kind)
-            connected = sum(bool(handshake) and handshake > deadline for handshake in seen)
+            self.add("corridor_peers", frappe.db.count(doctype, filters), kind=kind)
+            connected = frappe.db.count(doctype, {**filters, "last_handshake": (">", deadline)})
             self.add("corridor_peers_connected", connected, kind=kind)
 
     def add_traffic(self, interface: str):
