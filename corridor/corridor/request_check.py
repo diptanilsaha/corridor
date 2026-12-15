@@ -1,7 +1,7 @@
 import ipaddress
 import logging
 from typing import TYPE_CHECKING
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit, urlunsplit
 
 import frappe
 from frappe import _
@@ -41,6 +41,8 @@ GUEST_PATHS = frozenset(
 GUEST_PATH_PREFIXES = ("/assets/", "/files/")
 # What VPN-only staff reach off the VPN: the page that sends them there, and sign-out.
 OFF_VPN_PATHS = frozenset({"/use-vpn", "/logout"})
+# A connected device handshakes about every 2 minutes, and the hub reports it within a minute or so.
+CONNECTED_MINUTES = 4
 # The realtime server checks sessions through these, from the server, not over the VPN.
 REALTIME_PATHS = frozenset(
     {"/api/method/frappe.realtime.get_user_info", "/api/method/frappe.realtime.has_permission"}
@@ -105,11 +107,12 @@ class RequestCheck:
         raise frappe.PermissionError
 
     def login_via_key(self, key: str):
-        """Send VPN-only staff to the hub's VPN address before the one-time key is used, so their
+        """Send VPN-only staff to the VPN Desk entrance before the one-time key is used, so their
         session starts there."""
         from frappe.www.login import login_via_key
 
         user = frappe.cache.get_value(f"one_time_login_key:{key}")
+        path = self.get_local_path(frappe.form_dict.get("redirect-to"))
         desk_url = (
             user
             and self.is_vpn_required(user)
@@ -118,11 +121,48 @@ class RequestCheck:
         )
         if desk_url:
             frappe.local.response["type"] = "redirect"
-            frappe.local.response["location"] = (
-                f"{desk_url}/api/method/frappe.www.login.login_via_key?{urlencode({'key': key})}"
-            )
+            frappe.local.response["location"] = self.get_key_url(desk_url, key, path)
             return
         login_via_key(key)
+        # Frappe sends the new session to host_name, the public URL. Over the VPN it stays on the entrance.
+        if self.is_request_over_vpn and frappe.local.response.get("type") == "redirect":
+            location = urlsplit(frappe.local.response["location"])
+            chosen = urlunsplit(("", "", location.path, location.query, ""))
+            frappe.local.response["location"] = path or self.get_local_path(chosen) or "/desk"
+
+    def hand_over(self, path: str, connected: bool) -> str | None:
+        """Where /use-vpn sends a signed-in user: to `path` here when they may stay, or to the entrance with
+        a one-time key once one of their devices is connected. The public session ends, so the key carries
+        the sign-in. None keeps them on the page."""
+        user = frappe.session.user
+        if not self.is_vpn_required(user) or self.is_request_over_vpn:
+            return path
+        desk_url = self.network.get_desk_url()
+        if not desk_url or not (connected or self.is_connected(user)):
+            return None
+        key = frappe.generate_hash()
+        frappe.cache.set_value(f"one_time_login_key:{key}", user, expires_in_sec=120)
+        frappe.local.login_manager.logout()
+        return self.get_key_url(desk_url, key, path)
+
+    @staticmethod
+    def is_connected(user: str) -> bool:
+        """Whether the hub saw one of the user's devices recently."""
+        since = add_to_date(now_datetime(), minutes=-CONNECTED_MINUTES)
+        filters = {"owner": user, "enabled": 1, "last_handshake": (">", since)}
+        return bool(frappe.get_all("VPN Device", filters, limit=1))
+
+    @staticmethod
+    def get_key_url(desk_url: str, key: str, path: str | None) -> str:
+        query = {"key": key, **({"redirect-to": path} if path else {})}
+        return f"{desk_url}/api/method/frappe.www.login.login_via_key?{urlencode(query)}"
+
+    @staticmethod
+    def get_local_path(path: str | None) -> str | None:
+        """A path on this host. Browsers read "//x" and "/\\x" as another host."""
+        if isinstance(path, str) and path.startswith("/") and not path.startswith(("//", "/\\")):
+            return path
+        return None
 
     def is_vpn_required(self, user: str) -> bool:
         """Whether VPN-Only Desk limits this user. Engineers are exempt until their first device is

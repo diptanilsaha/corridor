@@ -1,5 +1,9 @@
+from urllib.parse import urlencode
+
 import frappe
 from frappe import _
+
+from corridor.corridor.request_check import RequestCheck
 
 no_cache = 1
 
@@ -7,9 +11,15 @@ no_cache = 1
 def get_context(context):
     if frappe.session.user == "Guest":
         raise frappe.PermissionError
-    path = frappe.form_dict.get("redirect-to") or "/desk"
-    if not path.startswith("/"):  # the VPN address stays the host
-        path = "/desk"
-    desk_url = frappe.get_cached_doc("VPN Network").get_desk_url()
-    context.vpn_url = desk_url + path if desk_url else None
+    check = RequestCheck(frappe.get_cached_doc("VPN Network"))
+    path = RequestCheck.get_local_path(frappe.form_dict.get("redirect-to")) or "/desk"
+    location = check.hand_over(path, connected=bool(frappe.form_dict.get("connected")))
+    if location:
+        frappe.local.flags.redirect_location = location
+        raise frappe.Redirect(302)  # not 301: browsers cache it, and the key works once
+    context.connected_url = (
+        "/use-vpn?" + urlencode({"redirect-to": path, "connected": 1})
+        if check.network.get_desk_url()
+        else None
+    )
     context.title = _("Use the VPN")

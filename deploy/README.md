@@ -62,7 +62,9 @@ Agent errors print only a stage. Read the details with `journalctl -u corridor-u
 
 ## VPN-only Desk
 
-With **VPN-Only Desk** on, staff use this site only through the VPN Desk entrance: `https://<Desk Hostname or hub VPN address>` with **HTTPS Entrance** on, else `http://<hub VPN address>`. Administrator and managers are limited at once. An engineer is limited when their first device is older than **Onboarding Window (Minutes)**, so they can download its configuration first. Sign-in links opened outside the VPN send staff to the VPN Desk entrance.
+With **VPN-Only Desk** on, staff use this site only through the VPN Desk entrance: `https://<Desk Hostname or hub VPN address>` with **HTTPS Entrance** on, else `http://<hub VPN address>`. Administrator and managers are limited at once. An engineer is limited when their first device is older than **Onboarding Window (Minutes)**, so they can download its configuration first. Sign-in links opened outside the VPN send staff to the VPN Desk entrance, where they stay after signing in. Staff with a session on the public address see a page that moves them to the entrance, signed in, once the hub sees one of their devices connected, or when they click **I Am Connected**. That ends the public session.
+
+Ask engineers to bookmark the entrance. On the public address they sign in again with an email link.
 
 The app trusts `X-Real-IP`, which only nginx sets: Pilot from the verified client, the entrance from the WireGuard peer.
 

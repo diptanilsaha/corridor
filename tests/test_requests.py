@@ -11,6 +11,7 @@ from urllib.parse import urlencode
 
 import frappe
 import frappe.app
+import frappe.config
 from frappe.utils import add_to_date, now_datetime
 from test_host import key
 from werkzeug.test import Client
@@ -177,28 +178,70 @@ class MembershipTests(VPNRequests, unittest.TestCase):
         self.assertEqual(status(manager, **public), 200)
 
     def test_vpn_only_staff_off_the_vpn_are_sent_to_it(self):
-        public = {**self.api_headers(MANAGER), "X-Real-IP": "203.0.113.9"}
-        self.save_network(vpn_only_desk=1)
-        hub = f"http://{self.hub.address}"
+        frappe.cache.delete_keys("rl:")  # every test request comes from one address
+        public, vpn = {"X-Real-IP": "203.0.113.9"}, {"X-Real-IP": "100.100.64.9"}
+        self.save_network(vpn_only_desk=1, onboarding_minutes=0)
+        headers = {**self.api_headers(MANAGER), **public}
+        status, location, _, _ = self.visit(None, "/desk/vpn-device", headers, view=1)
+        self.assertEqual(status, 302)
+        self.assertTrue(
+            location.endswith("/use-vpn?" + urlencode({"redirect-to": "/desk/vpn-device?view=1"}))
+        )
 
-        def use_vpn(client, redirect_to):
-            query = {"redirect-to": redirect_to}
-            with client.get("/use-vpn", query_string=query, headers=public) as response:
-                self.assertEqual(response.status_code, 200)
-                return response.get_data(as_text=True)
+        # An engineer signed in on the public address before their first device, as in onboarding.
+        signed_in = "/api/method/frappe.auth.get_logged_user"
+        key_path = "/api/method/frappe.www.login.login_via_key"
+        sid = self.visit(None, key_path, public, key=self.login_key(ENGINEER))[3]
+        device = self.device()
+        page = "/desk/vpn-device?view=1"
+        status, _, body, _ = self.visit(sid, "/use-vpn", public, **{"redirect-to": page})
+        self.assertEqual(status, 200)  # no device is connected yet
+        connected = "/use-vpn?" + urlencode({"redirect-to": page, "connected": 1})
+        self.assertIn(f'href="{connected.replace("&", "&amp;")}"', body)
+        refused = "Use the VPN to reach this site"  # what a signed-in user gets here, unlike a guest
+        self.assertIn(refused, self.visit(sid, signed_in, public)[2])  # the page keeps the session
 
-        with self.http(use_cookies=False) as client:
-            with client.get("/desk/vpn-device?view=1", headers=public) as response:
-                self.assertEqual(response.status_code, 302)
-                self.assertTrue(
-                    response.headers["Location"].endswith(
-                        "/use-vpn?" + urlencode({"redirect-to": "/desk/vpn-device?view=1"})
-                    )
+        for minutes in (-10, -1):  # a connected device handshakes about every 2 minutes
+            frappe.db.set_value(
+                "VPN Device", device.name, "last_handshake", add_to_date(now_datetime(), minutes=minutes)
+            )
+            frappe.db.commit()  # HTTP requests use other connections  # nosemgrep
+            status, location, _, _ = self.visit(sid, "/use-vpn", public, **{"redirect-to": page})
+            self.assertEqual(status, 200 if minutes == -10 else 302)
+        self.assertTrue(location.startswith(f"http://{self.hub.address}{key_path}?"), location)
+        self.assertNotIn(refused, self.visit(sid, signed_in, public)[2])  # the public session ended
+        _, location, _, sid = self.visit(None, location, vpn)
+        self.assertEqual(location, page)
+        self.assertEqual(self.visit(sid, signed_in, vpn)[2], f'{{"message":"{ENGINEER}"}}')
+
+        # "I Am Connected" moves without a recent handshake, and a path to another host stays here.
+        frappe.db.set_value("VPN Device", device.name, "last_handshake", None)
+        frappe.db.commit()  # HTTP requests use other connections  # nosemgrep
+        sid = self.visit(None, key_path, vpn, key=self.login_key(ENGINEER))[3]
+        query = {"redirect-to": "//evil.example", "connected": 1}
+        status, location, _, _ = self.visit(sid, "/use-vpn", public, **query)
+        self.assertEqual(status, 302)
+        self.assertIn("redirect-to=%2Fdesk", location)
+
+    @staticmethod
+    def login_key(user):
+        key = frappe.generate_hash()
+        frappe.cache.set_value(f"one_time_login_key:{key}", user, expires_in_sec=600)
+        return key
+
+    def visit(self, sid, path, headers, **query):
+        """One GET with session `sid`: its status, Location, body and the session it leaves."""
+        with self.http() as client:
+            if sid:
+                client.set_cookie("sid", sid)
+            with client.get(path, query_string=query or None, headers=headers) as response:
+                cookie = client.get_cookie("sid")
+                return (
+                    response.status_code,
+                    response.headers.get("Location", ""),
+                    response.get_data(as_text=True),
+                    cookie.value if cookie else None,
                 )
-            self.assertIn(f'href="{hub}/desk/vpn-device?view=1"', use_vpn(client, "/desk/vpn-device?view=1"))
-            self.assertIn(f'href="{hub}/desk"', use_vpn(client, "other.example"))
-            with client.get("/logout", headers=public) as response:
-                self.assertEqual(response.status_code, 200)
 
     def test_sign_in_links_move_vpn_only_staff_to_the_vpn(self):
         self.save_network(vpn_only_desk=1)
@@ -221,9 +264,16 @@ class MembershipTests(VPNRequests, unittest.TestCase):
             location, f"http://{self.hub.address}/api/method/frappe.www.login.login_via_key?key={key}"
         )
         self.assertFalse(used)
-        _, location, used = open_link(MANAGER, "100.100.64.9")
+        # Frappe would send the new session to host_name; over the VPN it stays on the entrance.
+        site_config = frappe.config.get_site_config
+        public = {"host_name": "https://vpn.example.test"}
+        with patch(
+            "frappe.config.get_site_config",
+            lambda *args, **kwargs: frappe._dict(site_config(*args, **kwargs), **public),
+        ):
+            _, location, used = open_link(MANAGER, "100.100.64.9")
         self.assertTrue(used)
-        self.assertNotIn(self.hub.address, location)
+        self.assertEqual(location, "/desk/vpn-device")
         _, location, used = open_link(ENGINEER, "203.0.113.9")
         self.assertTrue(used)
 
