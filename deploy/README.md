@@ -20,18 +20,24 @@ The command makes the keys on the host and installs:
 - `cor0` on port 51820, with forwarding on.
 - The hub firewall, which loads before `cor0`. Members reach only ping and Desk on ports 80 and 443. Restarting `corridor-firewall` also restarts `cor0`; the agent restores the peers within a minute.
 - The agent's units: a timer every minute, and a path unit that runs the agent when the app writes `sites/<site>/corridor/wake`. The agent calls the bench on `127.0.0.1`.
-- The VPN Desk entrance in `/etc/nginx/conf.d/corridor-desk.conf`, checked with `nginx -t`. Pilot leaves this file alone. `corridor-entrance.service` writes it again when **Desk Hostname** changes, and every hour.
+- The VPN Desk entrance in `/etc/nginx/conf.d/corridor-desk.conf`, checked with `nginx -t`. Pilot leaves this file alone. `corridor-entrance.service` writes it again when the entrance settings change, and every hour.
 
 ## HTTPS entrance
 
-Browsers treat `http://<hub VPN address>` as insecure. With a name, the hub serves Desk over HTTPS with a Let's Encrypt certificate.
+Browsers treat `http://<hub VPN address>` as insecure, so they hide WebCrypto and similar features. The hub can serve Desk over HTTPS with a certificate from its own CA. Each device trusts that CA once.
 
-1. In public DNS, add `desk.<domain> A <hub VPN address>`. The name works only through the tunnel.
-2. Make an API token for the DNS provider, scoped as tightly as it allows, and put it in a certbot credentials file on the hub. For `route53`, use an AWS credentials file.
-3. On the hub, run `sudo python3 /opt/corridor/host.py dns --config /etc/corridor/host.json --plugin <plugin> --credentials <file>`. Plugins: `cloudflare`, `digitalocean`, `dnsimple`, `gehirn`, `google`, `linode`, `ovh`, `rfc2136`, `route53` and `sakuracloud`. It installs the plugin and keeps a root-only copy of the file in `/etc/corridor/dns.ini`.
-4. On VPN Network, set **Desk Hostname**.
+`corridor-entrance.service` makes the CA in `/var/lib/corridor/ca/` on the hub's first run. The CA carries a name constraint: devices accept it only for the VPN subnet and **Desk Hostname**, never for other sites. The hub renews its 90-day certificate when under 30 days remain.
 
-`corridor-entrance.service` gets the certificate with the DNS-01 challenge, so Let's Encrypt never connects to the hub. Then it serves Desk on port 443, and port 80 redirects to the name. Desk links switch to HTTPS once the hub reports the certificate. After a failure it tries again after an hour, and VPN Network shows the error. certbot's own timer renews the certificate and reloads nginx. Read details with `journalctl -u corridor-entrance`.
+1. Optional: in public DNS, add `desk.<domain> A <hub VPN address>`, and set **Desk Hostname** on VPN Network. The name works only through the tunnel. Changing it makes a new CA, which every device must trust again.
+2. Each engineer downloads the CA certificate from VPN Network, checks its SHA-256 fingerprint, and trusts it:
+   - macOS: open the file in Keychain Access, then set **Trust** to **Always Trust**.
+   - Windows: open the file, then **Install Certificate** into **Trusted Root Certification Authorities**.
+   - iOS: open the file, install the profile in Settings, then turn it on under **General > About > Certificate Trust Settings**.
+   - Android: **Settings > Security > Encryption & credentials > Install a certificate > CA certificate**.
+   - Linux: copy it to `/usr/local/share/ca-certificates/` and run `sudo update-ca-certificates`. Chrome and Firefox keep their own stores: import it there too.
+3. Turn on **HTTPS Entrance** on VPN Network.
+
+Then the entrance serves Desk on port 443, and port 80 redirects to HTTPS. A device without the CA sees a certificate error. Desk links switch to HTTPS once the hub reports it. VPN Network shows certificate errors. Read details with `journalctl -u corridor-entrance`.
 
 ## Add a spoke
 
@@ -56,7 +62,7 @@ Agent errors print only a stage. Read the details with `journalctl -u corridor-u
 
 ## VPN-only Desk
 
-With **VPN-Only Desk** on, staff use this site only through the VPN Desk entrance: `https://<Desk Hostname>` once it has a certificate, else `http://<hub VPN address>`. Administrator and managers are limited at once. An engineer is limited when their first device is older than **Onboarding Window (Minutes)**, so they can download its configuration first. Sign-in links opened outside the VPN send staff to the VPN Desk entrance.
+With **VPN-Only Desk** on, staff use this site only through the VPN Desk entrance: `https://<Desk Hostname or hub VPN address>` with **HTTPS Entrance** on, else `http://<hub VPN address>`. Administrator and managers are limited at once. An engineer is limited when their first device is older than **Onboarding Window (Minutes)**, so they can download its configuration first. Sign-in links opened outside the VPN send staff to the VPN Desk entrance.
 
 The app trusts `X-Real-IP`, which only nginx sets: Pilot from the verified client, the entrance from the WireGuard peer.
 

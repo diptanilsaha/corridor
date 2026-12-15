@@ -2,9 +2,10 @@ import base64
 import fcntl
 import io
 import json
+import shutil
+import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from copy import deepcopy
 from pathlib import Path
@@ -24,6 +25,9 @@ from corridor.host import (
     WireGuard,
     main,
 )
+
+# Real OpenSSL 3, for the hub's CA. macOS's /usr/bin/openssl is LibreSSL, so take the one on PATH.
+OPENSSL = shutil.which("openssl")
 
 
 def key(byte):
@@ -104,10 +108,12 @@ class UpdateTests(unittest.TestCase):
             lambda d: d.update(access=dict(ACCESS, rules=[dict(ACCESS["rules"][0], source="100.100.65.3")])),
             lambda d: d.update(desk_hostname="100.100.64.1"),
             lambda d: d.update(desk_name="desk.example.test"),
+            lambda d: d.update(https_entrance=False),
+            lambda d: d.update(https_entrance=1),
         ]
         self.host.validate(SNAPSHOT)
         self.host.validate(dict(SNAPSHOT, access=ACCESS))
-        self.host.validate(dict(SNAPSHOT, desk_hostname="desk.example.test"))
+        self.host.validate(dict(SNAPSHOT, desk_hostname="desk.example.test", https_entrance=True))
         for mutate in mutations:
             snapshot = deepcopy(SNAPSHOT)
             mutate(snapshot)
@@ -270,8 +276,9 @@ class UpdateTests(unittest.TestCase):
         ipv6 = dict(snapshot, peers=[dict(snapshot["peers"][0], endpoint="[2001:db8::1]:51820")])
         current = (key(1), "100.100.64.0/24", "[2001:db8::1]:51820", "25")
         self.assertEqual(self.apply(current, host=spoke, snapshot=ipv6), [])
-        with self.assertRaises(ValueError):
-            spoke.validate(dict(snapshot, desk_hostname="desk.example.test"))
+        for field in ({"desk_hostname": "desk.example.test"}, {"https_entrance": True}):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                spoke.validate(dict(snapshot, **field))
 
     def test_wrong_interface_identity_prevents_mutation(self):
         with (
@@ -294,19 +301,22 @@ class UpdateTests(unittest.TestCase):
             finally:
                 self.reported, self.applied = reported, applied
 
-    def test_the_hub_asks_for_its_desk_hostname_and_reports_its_entrance(self):
-        served = {"name": "desk.example.test", "expires": "2027-03-01", "error": None}
-        (self.state / "entrance.json").write_text(json.dumps({**served, "tried": "desk.example.test"}))
-        self.update(snapshot=dict(SNAPSHOT, desk_hostname="desk.example.test"))
-        self.assertEqual(json.loads((self.state / "desk.json").read_text()), {"name": "desk.example.test"})
+    def test_the_hub_asks_for_its_entrance_and_reports_it(self):
+        served = {"https": True, "expires": "2027-03-01", "ca_certificate": "PEM", "ca_fingerprint": "ab"}
+        served["error"] = None
+        (self.state / "entrance.json").write_text(json.dumps(served))
+        snapshot = dict(SNAPSHOT, desk_hostname="desk.example.test", https_entrance=True)
+        self.update(snapshot=snapshot)
+        wanted = json.loads((self.state / "desk.json").read_text())
+        self.assertEqual(wanted, {"name": "desk.example.test", "https": True})
         self.assertEqual(self.reported.call_args.kwargs["entrance"], served)
         written = (self.state / "desk.json").stat().st_mtime_ns
-        self.update(snapshot=dict(SNAPSHOT, desk_hostname="desk.example.test"))
+        self.update(snapshot=snapshot)
         self.assertEqual(
             (self.state / "desk.json").stat().st_mtime_ns, written
         )  # the path unit sees changes only
         self.update(snapshot=dict(SNAPSHOT, revision=4))
-        self.assertEqual(json.loads((self.state / "desk.json").read_text()), {"name": None})
+        self.assertEqual(json.loads((self.state / "desk.json").read_text()), {"name": None, "https": False})
 
     def test_a_second_update_stops_while_one_runs(self):
         fetch = Mock()
@@ -501,18 +511,9 @@ class InstallerTests(unittest.TestCase):
             self.addCleanup(patcher.stop)
         self.root = root
         self.entrance = root / "nginx" / "corridor-desk.conf"
-        self.letsencrypt = root / "letsencrypt"
         # Tools found at these paths are installed: an existing file stands in for each.
         tools = (("NGINX", sys.executable), ("WG", sys.executable), ("NFT", sys.executable))
-        certbot = (
-            ("CERTBOT", sys.executable),
-            ("OPENSSL", "openssl"),
-            ("DPKG_QUERY", "dpkg-query"),
-            ("LETSENCRYPT", self.letsencrypt),
-            ("CERTBOT_FOLDERS", (self.letsencrypt, root / "certbot-lib", root / "certbot-log")),
-            ("DNS_CREDENTIALS", self.paths["config"] / "dns.ini"),
-        )
-        for attribute, value in (("ENTRANCE", self.entrance), *tools, *certbot):
+        for attribute, value in (("ENTRANCE", self.entrance), ("OPENSSL", "openssl"), *tools):
             patcher = patch.object(agent, attribute, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -522,31 +523,14 @@ class InstallerTests(unittest.TestCase):
         (self.bench / "sites" / "common_site_config.json").write_text('{"socketio_port": 9100}')
         self.wake = str(self.bench / "sites" / "vpn.example" / "corridor" / "wake")
         self.nginx_test = 0
-        self.commands, self.environments = [], []
-        self.certbot_error, self.dpkg_status = None, "installed"
+        self.commands, self.openssl_error = [], None
 
-        def execute(_, *command, input=None, env=None, **kwargs):
+        def execute(_, *command, input=None, check=True, **kwargs):
             self.commands.append(command)
-            self.environments.append(env)
-            if command[:2] == (sys.executable, "certonly"):
-                if self.certbot_error:
-                    return SimpleNamespace(
-                        stdout="",
-                        stderr=f"Saving debug log to x\n{self.certbot_error}\n{self.certbot_error}\nAsk for help\n",
-                        returncode=1,
-                    )
-                live = self.letsencrypt / "live" / "corridor-desk"
-                live.mkdir(parents=True, exist_ok=True)
-                (live / "fullchain.pem").write_text(command[command.index("-d") + 1])
-                return SimpleNamespace(stdout="", stderr="", returncode=0)
-            if command[0] == "openssl":  # the fake certificate file holds its name
-                name = Path(command[-1]).read_text()
-                output = (
-                    f"notAfter=Mar  1 12:00:00 2027 GMT\nX509v3 Subject Alternative Name:\n    DNS:{name}\n"
-                )
-                return SimpleNamespace(stdout=output, returncode=0)
-            if command[0] == "dpkg-query":
-                return SimpleNamespace(stdout=self.dpkg_status, returncode=0)
+            if command[0] == "openssl" and self.openssl_error:
+                raise subprocess.CalledProcessError(1, command, stderr=self.openssl_error)
+            if command[0] == "openssl":  # the real one makes the hub's CA and certificate
+                return subprocess.run([OPENSSL, *command[1:]], capture_output=True, text=True, check=check)
             output = {"genkey": "private-key", "pubkey": key(5)}.get(
                 command[1] if len(command) > 1 else "", ""
             )
@@ -827,80 +811,93 @@ class InstallerTests(unittest.TestCase):
             **extra,
         }
 
-    def serve(self, name, **config):
+    def serve(self, name, https=False):
         state = self.root / "state"
         state.mkdir(exist_ok=True)
-        (state / "desk.json").write_text(json.dumps({"name": name}))
+        (state / "desk.json").write_text(json.dumps({"name": name, "https": https}))
         self.commands.clear()
-        self.environments.clear()
-        return Entrance(self.hub_config(**config), state).serve()
+        return Entrance(self.hub_config(subnet="100.100.64.0/24"), state).serve()
 
-    def certbot_runs(self):
-        return [command for command in self.commands if command[:2] == (sys.executable, "certonly")]
+    def certificate(self, name):
+        path = self.root / "state" / "ca" / name
+        return subprocess.run(
+            [OPENSSL, "x509", "-noout", "-text", "-in", path], check=True, capture_output=True, text=True
+        ).stdout
 
-    def test_the_entrance_serves_https_once_desk_hostname_has_its_certificate(self):
-        self.assertEqual(self.serve(None), {"name": None, "expires": None, "error": None})
+    @unittest.skipUnless(OPENSSL, "needs openssl")
+    def test_the_entrance_keeps_a_constrained_ca_and_serves_https_when_turned_on(self):
+        served = self.serve(None)
+        self.assertEqual((served["https"], served["error"]), (False, None))
+        self.assertTrue(served["ca_certificate"].startswith("-----BEGIN CERTIFICATE-----"))
         self.assertIn(
             "listen 100.100.64.1:80;\n    server_name _;\n    client_max_body_size", self.entrance.read_text()
         )
-        self.assertIn("host.py dns", self.serve("desk.example.test")["error"])
         self.assertNotIn("443", self.entrance.read_text())
+        ca = self.certificate("ca.crt")
+        for text in (
+            "CA:TRUE, pathlen:0",
+            "Name Constraints: critical",
+            "IP:100.100.64.0/255.255.255.0",
+            "DNS:invalid",
+        ):
+            self.assertIn(text, ca)
 
-        served = self.serve("desk.example.test", dns_plugin="cloudflare")
-        self.assertEqual(served, {"name": "desk.example.test", "expires": "2027-03-01", "error": None})
-        [certbot] = self.certbot_runs()
-        for argument in ("--non-interactive", "--dns-cloudflare", "systemctl reload nginx"):
-            self.assertIn(argument, certbot)
-        self.assertEqual(certbot[certbot.index("--cert-name") + 1], "corridor-desk")
-        self.assertEqual(certbot[certbot.index("-d") + 1], "desk.example.test")
-        credentials = certbot[certbot.index("--dns-cloudflare-credentials") + 1]
-        self.assertEqual(credentials, str(self.paths["config"] / "dns.ini"))
+        on = self.serve(None, https=True)
+        self.assertEqual((on["https"], on["ca_fingerprint"]), (True, served["ca_fingerprint"]))
         entrance = self.entrance.read_text()
+        state = self.root / "state" / "ca"
         for line in (
-            "return 301 https://desk.example.test$request_uri;",
+            "return 301 https://100.100.64.1$request_uri;",
             "listen 100.100.64.1:443 ssl http2;",
-            f"ssl_certificate {self.letsencrypt}/live/corridor-desk/fullchain.pem;",
-            f"ssl_certificate_key {self.letsencrypt}/live/corridor-desk/privkey.pem;",
-            'add_header Strict-Transport-Security "max-age=31536000" always;',
+            f"ssl_certificate {state}/desk.crt;",
+            f"ssl_certificate_key {state}/desk.key;",
             "proxy_set_header X-Forwarded-Proto $scheme;",
             "proxy_set_header Origin $scheme://$http_host;",
         ):
             self.assertIn(line, entrance)
+        self.assertNotIn("Strict-Transport-Security", entrance)
         self.assertLess(
             self.commands.index((sys.executable, "-t")),
             self.commands.index(("/usr/bin/systemctl", "reload", "nginx")),
         )
+        self.assertEqual((state / "ca.key").stat().st_mode & 0o777, 0o600)
 
-        self.serve("desk.example.test", dns_plugin="cloudflare")
-        self.assertEqual(self.certbot_runs(), [])  # the certificate on disk already has the name
-        served = self.serve("other.example.test", dns_plugin="route53")
-        self.assertEqual(served["name"], "other.example.test")
-        [certbot] = self.certbot_runs()
-        self.assertNotIn("--dns-route53-credentials", certbot)
-        environment = self.environments[self.commands.index(certbot)]
-        self.assertEqual(environment, {"AWS_SHARED_CREDENTIALS_FILE": str(self.paths["config"] / "dns.ini")})
-
-    def test_a_failed_certificate_keeps_http_and_waits_an_hour(self):
-        self.certbot_error = "DNS problem: NXDOMAIN looking up TXT"
-        served = self.serve("desk.example.test", dns_plugin="cloudflare")
-        self.assertEqual(served["error"], "DNS problem: NXDOMAIN looking up TXT")
-        self.assertIsNone(served["name"])
-        self.assertNotIn("443", self.entrance.read_text())
-        self.assertEqual(self.serve("desk.example.test", dns_plugin="cloudflare")["error"], served["error"])
-        self.assertEqual(self.certbot_runs(), [])
-        self.serve("other.example.test", dns_plugin="cloudflare")
-        self.assertEqual(len(self.certbot_runs()), 1)  # a new name tries at once
-        self.certbot_error = (
-            "Domain: other.example.test\nDetail: DNS problem: SERVFAIL\nHint: check the TXT record"
+        named = self.serve("desk.example.test", https=True)
+        self.assertNotEqual(named["ca_fingerprint"], served["ca_fingerprint"])  # the constraint names it
+        self.assertIn("DNS:desk.example.test", self.certificate("ca.crt"))
+        # GnuTLS checks a subject CN against the DNS constraint, so the names are in a critical SAN alone.
+        certificate = self.certificate("desk.crt")
+        self.assertIn("Subject: \n", certificate)
+        self.assertIn("Subject Alternative Name: critical", certificate)
+        self.assertIn("IP Address:100.100.64.1, DNS:desk.example.test", certificate)
+        self.assertIn("return 301 https://desk.example.test$request_uri;", self.entrance.read_text())
+        verify = subprocess.run(
+            [OPENSSL, "verify", "-CAfile", state / "ca.crt", state / "desk.crt"],
+            check=False,
+            capture_output=True,
+            text=True,
         )
-        with patch.object(agent.time, "time", return_value=time.time() + 3601):
-            self.assertEqual(
-                self.serve("other.example.test", dns_plugin="cloudflare")["error"],
-                "Detail: DNS problem: SERVFAIL",
-            )
-        self.certbot_error = None
-        with patch.object(agent.time, "time", return_value=time.time() + 7202):
-            self.assertIsNone(self.serve("other.example.test", dns_plugin="cloudflare")["error"])
+        self.assertEqual(verify.returncode, 0, verify.stderr)
+
+    @unittest.skipUnless(OPENSSL, "needs openssl")
+    def test_the_entrance_renews_its_certificate_near_its_end(self):
+        first = self.serve(None, https=True)
+        before = self.certificate("desk.crt")
+        self.serve(None, https=True)
+        self.assertEqual(self.certificate("desk.crt"), before)
+        with patch.object(agent, "RENEW_DAYS", 91):
+            renewed = self.serve(None, https=True)
+        self.assertNotEqual(self.certificate("desk.crt"), before)
+        self.assertEqual(renewed["ca_fingerprint"], first["ca_fingerprint"])
+
+    def test_a_certificate_failure_keeps_http(self):
+        self.openssl_error = 'req: Can\'t open "ca.key" for writing\n'
+        served = self.serve(None, https=True)
+        self.assertFalse(served["https"])
+        self.assertEqual(
+            served["error"], "Could not make the hub's certificate: req: Can't open \"ca.key\" for writing"
+        )
+        self.assertNotIn("443", self.entrance.read_text())
 
     def test_the_entrance_reports_an_nginx_rejection(self):
         self.nginx_test = 1
@@ -911,37 +908,6 @@ class InstallerTests(unittest.TestCase):
             record["error"], 'nginx rejected the VPN Desk entrance: nginx: [emerg] unknown directive "x"'
         )
         self.assertEqual(Entrance.get_served(self.root / "state")["error"], record["error"])
-
-    def test_dns_setup_installs_the_plugin_and_keeps_its_credentials_root_only(self):
-        credentials = self.root / "cloudflare.ini"
-        credentials.write_text("dns_cloudflare_api_token = secret\n")
-        config_path = self.paths["config"] / "host.json"
-        self.paths["config"].mkdir()
-        config_path.write_text(json.dumps(self.hub_config()))
-        for config, plugin, missing in (
-            (dict(self.hub_config(), topology="spoke"), "cloudflare", {"CERTBOT": sys.executable}),
-            (self.hub_config(), "godaddy", {"CERTBOT": sys.executable}),
-            (self.hub_config(), "cloudflare", {"CERTBOT": "/nonexistent/certbot"}),
-        ):
-            with (
-                self.subTest(plugin=plugin, missing=missing),
-                patch.multiple(agent, **missing),
-                self.assertRaises(agent.MissingRequirement),
-            ):
-                Installer().setup_dns(config, config_path, plugin, credentials)
-        self.dpkg_status = "not-installed"
-        with patch.object(agent, "APT_GET", sys.executable):
-            Installer().setup_dns(self.hub_config(), config_path, "cloudflare", credentials)
-        apt = ("/usr/bin/env", "DEBIAN_FRONTEND=noninteractive", sys.executable)
-        self.assertIn((*apt, "install", "-y", "-q", "python3-certbot-dns-cloudflare"), self.commands)
-        stored = self.paths["config"] / "dns.ini"
-        self.assertEqual(stored.read_text(), credentials.read_text())
-        self.assertEqual(stored.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(json.loads(config_path.read_text())["dns_plugin"], "cloudflare")
-        self.assertTrue((self.root / "certbot-log").is_dir())
-        self.assertEqual(
-            self.commands[-1], ("/usr/bin/systemctl", "start", "--no-block", "corridor-entrance.service")
-        )
 
     def test_upgrade_reloads_changed_hub_firewall_rules(self):
         restart = ("/usr/bin/systemctl", "restart", "corridor-firewall.service")

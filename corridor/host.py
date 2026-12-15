@@ -10,7 +10,6 @@ import ssl
 import subprocess
 import sys
 import tempfile
-import time
 from datetime import datetime
 from pathlib import Path
 from string import Template
@@ -29,8 +28,8 @@ SNAPSHOT_FIELDS = {
     "peers",
     "access",
 }
-# The hub's snapshot also has `desk_hostname` once a manager sets it.
-HUB_FIELDS = {"desk_hostname"}
+# The hub's snapshot also has `desk_hostname` and `https_entrance` once a manager sets them.
+HUB_FIELDS = {"desk_hostname", "https_entrance"}
 PEER_FIELDS = {"public_key", "address", "endpoint", "allowed_ips"}
 ACCESS_FIELDS = {"restricted", "services", "rules"}
 RULE_FIELDS = {"source", "destination", "ports"}
@@ -38,7 +37,7 @@ ACCESS_TABLE = "inet corridor_access"
 # Absolute paths, so the agent never depends on PATH.
 WG, NFT, SYSTEMCTL, PYTHON = "/usr/bin/wg", "/usr/sbin/nft", "/usr/bin/systemctl", "/usr/bin/python3"
 IP, SYSCTL, NGINX, APT_GET = "/usr/sbin/ip", "/usr/sbin/sysctl", "/usr/sbin/nginx", "/usr/bin/apt-get"
-CERTBOT, OPENSSL, DPKG_QUERY = "/usr/bin/certbot", "/usr/bin/openssl", "/usr/bin/dpkg-query"
+OPENSSL = "/usr/bin/openssl"
 HUB_PORT = 51820
 MAX_PEERS = 10000
 # Peers per `wg set` call, so a full hub fits in a few calls well under the kernel's argument limit.
@@ -50,27 +49,9 @@ UNIT_DIR = Path("/etc/systemd/system")
 SYSCTL_DIR = Path("/etc/sysctl.d")
 STATE_DIR = Path("/var/lib/corridor")
 ENTRANCE = Path("/etc/nginx/conf.d/corridor-desk.conf")
-LETSENCRYPT = Path("/etc/letsencrypt")
-DESK_CERTIFICATE = "corridor-desk"
-DNS_CREDENTIALS = CONFIG_DIR / "dns.ini"
-# The entrance unit cannot create these: /etc is read-only to it.
-CERTBOT_FOLDERS = (LETSENCRYPT, Path("/var/lib/letsencrypt"), Path("/var/log/letsencrypt"))
-# Certbot DNS plugins that Ubuntu packages as python3-certbot-dns-<plugin> and that take
-# --dns-<plugin>-credentials. Route 53 reads the file as AWS credentials instead.
-DNS_PLUGINS = (
-    "cloudflare",
-    "digitalocean",
-    "dnsimple",
-    "gehirn",
-    "google",
-    "linode",
-    "ovh",
-    "rfc2136",
-    "route53",
-    "sakuracloud",
-)
-# Let's Encrypt allows 5 failed validations per hostname per hour.
-CERTIFICATE_RETRY_SECONDS = 3600
+CA_DAYS, CERTIFICATE_DAYS, RENEW_DAYS = 3650, 90, 30
+# A minimal config, so openssl adds no default extensions such as CA:TRUE to the entrance certificate.
+OPENSSL_CONFIG = "[req]\ndistinguished_name = dn\n[dn]\n"
 SITE_NAME = r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}"
 UPDATE_SERVICE = """[Unit]
 Description=Apply current Corridor membership
@@ -128,9 +109,9 @@ Unit=corridor-update.service
 [Install]
 WantedBy=paths.target
 """
-# The update unit cannot write /etc, so it records the wanted Desk Hostname in desk.json, and this unit
-# gets the certificate and writes the entrance. It runs when desk.json changes, and hourly for retries and
-# renewed expiry dates. Then the update agent reports the result.
+# The update unit cannot write /etc or reload nginx, so it records the wanted entrance in desk.json, and this
+# unit keeps the hub's CA and certificate and writes the entrance. It runs when desk.json changes, and hourly
+# to renew the certificate. Then the update agent reports the result.
 ENTRANCE_SERVICE = """[Unit]
 Description=Serve the Corridor VPN Desk entrance
 StartLimitIntervalSec=0
@@ -144,13 +125,13 @@ ExecStartPost=/usr/bin/systemctl start --no-block corridor-update.service
 UMask=0022
 NoNewPrivileges=true
 ProtectSystem=strict
-ReadWritePaths=/etc/nginx/conf.d /var/lib/corridor -/run/nginx.pid -/etc/letsencrypt -/var/lib/letsencrypt -/var/log/letsencrypt -/var/log/nginx -/var/lib/nginx
+ReadWritePaths=/etc/nginx/conf.d /var/lib/corridor -/run/nginx.pid -/var/log/nginx -/var/lib/nginx
 ProtectHome=read-only
 PrivateTmp=true
-TimeoutStartSec=900
+TimeoutStartSec=120
 """
 ENTRANCE_PATH = """[Unit]
-Description=Serve the Corridor VPN Desk entrance when Desk Hostname changes
+Description=Serve the Corridor VPN Desk entrance when its settings change
 
 [Path]
 PathChanged=/var/lib/corridor/desk.json
@@ -160,7 +141,7 @@ Unit=corridor-entrance.service
 WantedBy=paths.target
 """
 ENTRANCE_TIMER = """[Unit]
-Description=Retry the Corridor Desk certificate and refresh its expiry date
+Description=Renew the Corridor VPN Desk certificate
 
 [Timer]
 OnBootSec=2min
@@ -281,18 +262,18 @@ $front
 """)
 HTTP_FRONT = Template("""    listen $address:80;
     server_name _;""")
-# HTTP redirects to Desk Hostname. Ubuntu 24.04's nginx 1.24 takes http2 only on the listen line.
+# HTTP redirects to HTTPS. No HSTS, so a device without the hub's CA can still be sent back to HTTP.
+# Ubuntu 24.04's nginx 1.24 takes http2 only on the listen line.
 HTTPS_FRONT = Template("""    listen $address:80;
     server_name _;
-    return 301 https://$name$$request_uri;
+    return 301 https://$host$$request_uri;
 }
 
 server {
     listen $address:443 ssl http2;
     server_name _;
-    ssl_certificate $live/fullchain.pem;
-    ssl_certificate_key $live/privkey.pem;
-    add_header Strict-Transport-Security "max-age=31536000" always;""")
+    ssl_certificate $certificate;
+    ssl_certificate_key $key;""")
 # About 140 bytes per hub peer, so the response cap leaves room for MAX_PEERS.
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
@@ -310,12 +291,7 @@ class WireGuard:
         self.interface = interface
 
     def execute(
-        self,
-        *command: str,
-        timeout: int = 15,
-        check: bool = True,
-        input: str | None = None,
-        env: dict | None = None,
+        self, *command: str, timeout: int = 15, check: bool = True, input: str | None = None
     ) -> subprocess.CompletedProcess:
         return subprocess.run(
             list(command),
@@ -324,7 +300,7 @@ class WireGuard:
             text=True,
             capture_output=True,
             timeout=timeout,
-            env=dict(os.environ, LC_ALL="C", **(env or {})),
+            env=dict(os.environ, LC_ALL="C"),
         )
 
     def show(self, field: str) -> str:
@@ -569,9 +545,9 @@ class Host:
         return result
 
     @staticmethod
-    def request_entrance(path: Path, name: str | None):
-        """Ask corridor-entrance.service, through its path unit, to serve this Desk Hostname."""
-        text = json.dumps({"name": name}) + "\n"
+    def request_entrance(path: Path, name: str | None, https: bool):
+        """Ask corridor-entrance.service, through its path unit, to serve Desk with these settings."""
+        text = json.dumps({"name": name, "https": https}) + "\n"
         if not path.exists() or path.read_text() != text:
             Installer.write(path, text, 0o600)
 
@@ -620,7 +596,9 @@ class Host:
             self.stage = "state"
             self.accept_revision(state / "revision.json", snapshot["revision"], digest)
             if snapshot["topology"] == "hub":
-                self.request_entrance(state / "desk.json", snapshot.get("desk_hostname"))
+                self.request_entrance(
+                    state / "desk.json", snapshot.get("desk_hostname"), bool(snapshot.get("https_entrance"))
+                )
             self.stage = "apply"
             try:
                 self.apply(snapshot)
@@ -644,10 +622,12 @@ class Host:
                 raise ValueError("Host identity or network changed; reprovision the host")
         if snapshot["topology"] not in ("hub", "spoke"):
             raise ValueError("Unknown topology")
+        if HUB_FIELDS & set(snapshot) and snapshot["topology"] != "hub":
+            raise ValueError("Only the hub serves Desk")
         if "desk_hostname" in snapshot:
-            if snapshot["topology"] != "hub":
-                raise ValueError("Only the hub serves Desk")
             WireGuard.parse_hostname(snapshot["desk_hostname"])
+        if "https_entrance" in snapshot and snapshot["https_entrance"] is not True:
+            raise ValueError("Invalid HTTPS entrance setting")
         peers = snapshot["peers"]
         if not isinstance(peers, list) or len(peers) > MAX_PEERS:
             raise ValueError("Invalid peer list")
@@ -891,36 +871,13 @@ class Installer:
             )
         packages = {WG: "wireguard-tools", **({NFT: "nftables"} if hub else {})}
         missing = [package for tool, package in packages.items() if not Path(tool).exists()]
-        if missing:
-            self.apt_install(missing)
-
-    def apt_install(self, packages: list[str]):
+        if not missing:
+            return
         if not Path(APT_GET).exists():
-            raise MissingRequirement(f"Install {' and '.join(packages)}, then run this again")
+            raise MissingRequirement(f"Install {' and '.join(missing)}, then run this again")
         apt = ("/usr/bin/env", "DEBIAN_FRONTEND=noninteractive", APT_GET)
         self.wireguard.execute(*apt, "update", "-q", timeout=300)
-        self.wireguard.execute(*apt, "install", "-y", "-q", *packages, timeout=600)
-
-    def setup_dns(self, config: dict, config_path: Path, plugin: str, credentials: Path) -> dict:
-        """Let the hub get Desk Hostname's certificate: certbot's plugin for the DNS provider, and its
-        credentials, root-only."""
-        self.stage = "dns"
-        if config["topology"] != "hub":
-            raise MissingRequirement("Only the hub serves Desk; run this on the hub")
-        if plugin not in DNS_PLUGINS:
-            raise MissingRequirement(f"Choose one of these DNS plugins: {', '.join(DNS_PLUGINS)}")
-        if not Path(CERTBOT).exists():
-            raise MissingRequirement("Install certbot with apt, then run this again")
-        package = f"python3-certbot-dns-{plugin}"
-        status = self.wireguard.execute(DPKG_QUERY, "-W", "-f=${db:Status-Status}", package, check=False)
-        if status.stdout.strip() != "installed":
-            self.apt_install([package])
-        for folder in CERTBOT_FOLDERS:
-            folder.mkdir(mode=0o755, parents=True, exist_ok=True)
-        self.write(DNS_CREDENTIALS, credentials.read_text(), 0o600)
-        self.write(config_path, json.dumps({**config, "dns_plugin": plugin}, indent=2) + "\n", 0o600)
-        self.wireguard.execute(SYSTEMCTL, "start", "--no-block", "corridor-entrance.service", timeout=60)
-        return {"dns_plugin": plugin}
+        self.wireguard.execute(*apt, "install", "-y", "-q", *missing, timeout=600)
 
     def install_hub_system(self, interface: str, subnet: ipaddress.IPv4Network):
         """Forwarding, and the firewall, which loads before the tunnel so it never runs open. Upgrade runs
@@ -940,18 +897,21 @@ class Installer:
             self.wireguard.execute(SYSTEMCTL, "restart", "corridor-firewall.service", timeout=60)
             self.wireguard.execute(SYSTEMCTL, "start", "--no-block", "corridor-update.service", timeout=60)
 
-    def install_entrance(self, config: dict, desk_hostname: str | None = None):
-        """Serve Desk at the hub's VPN address, or with `desk_hostname` over HTTPS with its certificate.
-        Values come from this host's own checks: the app never sends nginx text to root. If nginx
-        rejects the file, the previous one stays."""
+    def install_entrance(self, config: dict, https_host: str | None = None, certificates: Path | None = None):
+        """Serve Desk at the hub's VPN address over HTTP, or at `https_host` over HTTPS with the
+        certificate in `certificates`. Values come from this host's own checks: the app never sends nginx
+        text to root. If nginx rejects the file, the previous one stays."""
         self.stage = "entrance"
         bench = self.get_bench(self.validate_wake(config["wake"]), config["site"])
         ports = json.loads((bench / "sites" / "common_site_config.json").read_text())
         address = ipaddress.IPv4Address(config["address"])
-        if desk_hostname:
-            live = LETSENCRYPT / "live" / DESK_CERTIFICATE
-            name = WireGuard.parse_hostname(desk_hostname)
-            front = HTTPS_FRONT.substitute(address=address, name=name, live=live)
+        if https_host:
+            front = HTTPS_FRONT.substitute(
+                address=address,
+                host=https_host,
+                certificate=certificates / "desk.crt",
+                key=certificates / "desk.key",
+            )
         else:
             front = HTTP_FRONT.substitute(address=address)
         text = HUB_ENTRANCE.substitute(
@@ -1020,8 +980,7 @@ class Installer:
         before = hashlib.sha256(target.read_bytes()).hexdigest() if target.exists() else None
         self.write(target, raw.decode(), 0o644)
         self.stage = "units"
-        # On the hub, units also serves the entrance, which may wait for a certificate.
-        self.wireguard.execute(PYTHON, str(target), "units", "--config", str(config_path), timeout=900)
+        self.wireguard.execute(PYTHON, str(target), "units", "--config", str(config_path), timeout=120)
         after = hashlib.sha256(raw).hexdigest()
         return {"agent": after, "changed": before != after}
 
@@ -1070,12 +1029,14 @@ class Installer:
 
 
 class Entrance:
-    """The hub's Desk entrance, run by corridor-entrance.service as root: HTTPS once Desk Hostname has a
-    certificate, else HTTP at the hub's VPN address. The update agent records the wanted name in
-    desk.json, and reports entrance.json, which this writes."""
+    """The hub's Desk entrance, run by corridor-entrance.service as root. The hub keeps its own CA, made
+    once, and an entrance certificate it renews. It serves HTTPS when the network turns it on, else HTTP at
+    the hub's VPN address. The update agent records the wanted settings in desk.json, and reports
+    entrance.json, which this writes."""
 
     def __init__(self, config: dict, state: Path):
         self.config, self.state = config, state
+        self.certificates = state / "ca"
         self.installer = Installer(config["interface"])
         self.stage = "entrance"
 
@@ -1083,87 +1044,122 @@ class Entrance:
         self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
         with (self.state / "entrance.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            name = self.read(self.state / "desk.json").get("name")
-            name = name and WireGuard.parse_hostname(name)
-            last = self.read(self.state / "entrance.json")
-            error, failed_at = None, None
-            certificate = self.inspect()
-            if name and certificate.get("name") != name:
-                if not self.config.get("dns_plugin"):
-                    error = "Set up the DNS provider on the hub with host.py dns"
-                elif (
-                    last.get("tried") == name
-                    and time.time() - (last.get("failed_at") or 0) < CERTIFICATE_RETRY_SECONDS
-                ):
-                    error, failed_at = last.get("error"), last.get("failed_at")
-                else:
-                    error = self.obtain(name)
-                    failed_at = time.time() if error else None
-                    certificate = self.inspect()
+            wanted = self.read(self.state / "desk.json")
+            name = wanted.get("name") and WireGuard.parse_hostname(wanted["name"])
+            served = {"https": False, "expires": None, "ca_certificate": None, "ca_fingerprint": None}
+            served["error"] = None
             try:
-                self.installer.install_entrance(
-                    self.config, name if certificate.get("name") == name else None
-                )
+                self.stage = "certificate"
+                served.update(self.keep_certificates(name))
+            except (OSError, subprocess.SubprocessError) as failed:
+                served["error"] = f"Could not make the hub's certificate: {self.describe(failed)}"
+            https = wanted.get("https") is True and served["expires"] is not None
+            try:
+                self.stage = "entrance"
+                host = name or self.config["address"]
+                self.installer.install_entrance(self.config, host if https else None, self.certificates)
+                served["https"] = https
             except ValueError as rejected:
-                error = str(rejected)
+                served["error"] = str(rejected)
                 raise
             finally:
-                served = {
-                    "name": certificate.get("name"),
-                    "expires": certificate.get("expires"),
-                    "error": error,
-                }
-                record = {**served, "tried": name, "failed_at": failed_at}
-                Installer.write(self.state / "entrance.json", json.dumps(record) + "\n", 0o600)
+                Installer.write(self.state / "entrance.json", json.dumps(served) + "\n", 0o600)
             return served
 
-    def obtain(self, name: str) -> str | None:
-        """Get or replace the certificate with the DNS-01 challenge. Returns certbot's error, if any."""
-        self.stage = "certificate"
-        plugin = self.config["dns_plugin"]
-        command = [
-            CERTBOT,
-            "certonly",
-            "--non-interactive",
-            "--agree-tos",
-            "--register-unsafely-without-email",
-        ]
-        command += ["--cert-name", DESK_CERTIFICATE, "-d", name, f"--dns-{plugin}"]
-        command += ["--deploy-hook", "systemctl reload nginx"]
-        env = None
-        if plugin == "route53":
-            env = {"AWS_SHARED_CREDENTIALS_FILE": str(DNS_CREDENTIALS)}
-        else:
-            command += [f"--dns-{plugin}-credentials", str(DNS_CREDENTIALS)]
-        result = self.installer.wireguard.execute(*command, check=False, timeout=600, env=env)
-        if not result.returncode:
-            return None
-        # The CA's reasons are on Detail lines; other errors end before certbot's lines about its log.
-        boilerplate = ("Saving debug log", "Ask for help", "See the logfile")
-        lines = [line.strip() for line in (result.stderr or result.stdout).splitlines()]
-        lines = [line for line in lines if line and not line.startswith(boilerplate)]
-        details = [line for line in lines if line.startswith("Detail:")]
-        return " ".join(dict.fromkeys(details or lines[-2:]))[:500] or "certbot failed"
+    def keep_certificates(self, name: str | None) -> dict:
+        """Make the CA once per Desk Hostname, since its name constraint names it, and the entrance
+        certificate when it is missing, older than the CA or near its end."""
+        self.certificates.mkdir(mode=0o700, exist_ok=True)
+        ca, certificate = self.certificates / "ca.crt", self.certificates / "desk.crt"
+        config = self.certificates / "openssl.cnf"
+        config.write_text(OPENSSL_CONFIG)
+        if self.read(self.certificates / "ca.json") != {"name": name} or not ca.exists():
+            certificate.unlink(missing_ok=True)
+            self.make_ca(config, name)
+            Installer.write(self.certificates / "ca.json", json.dumps({"name": name}) + "\n", 0o600)
+        renew = str(RENEW_DAYS * 86400)
+        if (
+            not certificate.exists()
+            or self.openssl(
+                "x509", "-noout", "-checkend", renew, "-in", str(certificate), check=False
+            ).returncode
+        ):
+            self.make_certificate(config, name)
+        expires = self.openssl("x509", "-noout", "-enddate", "-in", str(certificate)).stdout
+        end = datetime.strptime(expires.split("=", 1)[1].strip(), "%b %d %H:%M:%S %Y %Z")
+        pem = ca.read_text()
+        der = base64.b64decode("".join(pem.strip().splitlines()[1:-1]))
+        return {
+            "expires": end.date().isoformat(),
+            "ca_certificate": pem,
+            "ca_fingerprint": hashlib.sha256(der).hexdigest(),
+        }
 
-    def inspect(self) -> dict:
-        """The name and expiry date of the certificate on disk, or {} without one."""
-        chain = LETSENCRYPT / "live" / DESK_CERTIFICATE / "fullchain.pem"
-        if not chain.exists():
-            return {}
-        output = self.installer.wireguard.execute(
-            OPENSSL, "x509", "-noout", "-enddate", "-ext", "subjectAltName", "-in", str(chain)
-        ).stdout
-        names, expires = re.findall(r"DNS:([A-Za-z0-9.-]+)", output), re.search(r"notAfter=(.+)", output)
-        if not names or not expires:
-            return {}
-        end = datetime.strptime(expires[1].strip(), "%b %d %H:%M:%S %Y %Z")
-        return {"name": names[0].lower(), "expires": end.date().isoformat()}
+    def make_ca(self, config: Path, name: str | None):
+        """A name constraint limits the CA to the VPN subnet and Desk Hostname. Without a DNS subtree a
+        device would trust it for every name, so a CA without Desk Hostname permits only `invalid`."""
+        subnet = WireGuard.parse_subnet(self.config["subnet"])
+        constraint = f"critical,permitted;IP:{subnet.network_address}/{subnet.netmask},permitted;DNS:{name or 'invalid'}"
+        self.make_key_pair(
+            config,
+            "ca",
+            CA_DAYS,
+            f"/CN=Corridor VPN Desk CA for {self.config['site']}",
+            "basicConstraints=critical,CA:TRUE,pathlen:0",
+            "keyUsage=critical,keyCertSign,cRLSign",
+            "subjectKeyIdentifier=hash",
+            f"nameConstraints={constraint}",
+        )
+
+    def make_certificate(self, config: Path, name: str | None):
+        address = self.config["address"]
+        names = f"IP:{address}" + (f",DNS:{name}" if name else "")
+        self.make_key_pair(
+            config,
+            "desk",
+            CERTIFICATE_DAYS,
+            # No subject: GnuTLS checks a CN against the DNS constraint. The names are in the SAN alone.
+            "/",
+            f"subjectAltName=critical,{names}",
+            "basicConstraints=critical,CA:FALSE",
+            "keyUsage=critical,digitalSignature",
+            "extendedKeyUsage=serverAuth",
+            signer=("-CA", str(self.certificates / "ca.crt"), "-CAkey", str(self.certificates / "ca.key")),
+        )
+
+    def make_key_pair(self, config: Path, stem: str, days: int, subject: str, *extensions: str, signer=()):
+        key = self.certificates / f"{stem}.key"
+        command = ["req", "-x509", "-new", "-config", str(config), "-newkey", "ec", "-pkeyopt"]
+        command += ["ec_paramgen_curve:P-256", "-noenc", "-keyout", str(key)]
+        command += [
+            "-out",
+            str(self.certificates / f"{stem}.crt"),
+            "-days",
+            str(days),
+            "-subj",
+            subject,
+            *signer,
+        ]
+        for extension in extensions:
+            command += ["-addext", extension]
+        self.openssl(*command)
+        key.chmod(0o600)
+
+    def openssl(self, *arguments: str, check: bool = True) -> subprocess.CompletedProcess:
+        return self.installer.wireguard.execute(OPENSSL, *arguments, check=check, timeout=60)
+
+    @staticmethod
+    def describe(failed: Exception) -> str:
+        output = getattr(failed, "stderr", None) or str(failed)
+        lines = [line.strip() for line in output.splitlines() if line.strip()]
+        return (lines[-1] if lines else type(failed).__name__)[:300]
 
     @staticmethod
     def get_served(state: Path) -> dict | None:
         """What the entrance last served, for the hub's report. None before its first run."""
         record = Entrance.read(state / "entrance.json")
-        return {field: record.get(field) for field in ("name", "expires", "error")} if record else None
+        fields = ("https", "expires", "ca_certificate", "ca_fingerprint", "error")
+        return {field: record.get(field) for field in fields} if record else None
 
     @staticmethod
     def read(path: Path) -> dict:
@@ -1181,12 +1177,9 @@ def main():
     update.add_argument("--state", type=Path, required=True)
     upgrade = commands.add_parser("upgrade", help="install this app's current agent and its units")
     units = commands.add_parser("units", help="install this agent's units, and on the hub its entrance")
-    entrance = commands.add_parser("entrance", help="on the hub, serve Desk and get its certificate")
+    entrance = commands.add_parser("entrance", help="on the hub, serve Desk and keep its certificate")
     entrance.add_argument("--state", type=Path, required=True)
-    dns = commands.add_parser("dns", help="on the hub, set up the DNS provider for Desk's certificate")
-    dns.add_argument("--plugin", required=True, help="certbot DNS plugin, such as cloudflare or route53")
-    dns.add_argument("--credentials", type=Path, required=True, help="the plugin's credentials file")
-    for command in (update, upgrade, units, entrance, dns):
+    for command in (update, upgrade, units, entrance):
         command.add_argument("--config", type=Path, required=True)
     enroll = commands.add_parser("enroll", help="join the network")
     enroll.add_argument("--url", required=True)
@@ -1226,9 +1219,6 @@ def main():
             elif args.command == "entrance":
                 worker = Entrance(config, args.state)
                 result = worker.serve()
-            elif args.command == "dns":
-                worker = Installer(config["interface"])
-                result = worker.setup_dns(config, args.config, args.plugin, args.credentials)
             else:
                 worker = Host(config)
                 result = worker.update(args.state)
