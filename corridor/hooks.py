@@ -20,6 +20,8 @@ fixtures = [{"dt": "Role", "filters": [["name", "in", ["VPN Manager", "VPN Engin
 after_install = "corridor.corridor.doctype.vpn_network.vpn_network.after_install"
 user_invitation = {"allowed_roles": {"VPN Manager": ["VPN Engineer"]}}
 auth_hooks = ["corridor.corridor.request_check.check_request"]
+page_renderer = ["corridor.www.corridor_desk_ca.DeskCAPage"]
+
 override_whitelisted_methods = {
     "frappe.www.login.login_via_key": "corridor.corridor.request_check.login_via_key"
 }

@@ -84,6 +84,7 @@ class MembershipTests(VPNRequests, unittest.TestCase):
                 "vpn_only_desk": 0,
                 "onboarding_minutes": 30,
                 "guest_requests": "Log",
+                "desk_ca_certificate": None,
             },
         )
         for email in (ENGINEER, OTHER, HUB, SPOKE):
@@ -316,6 +317,7 @@ class MembershipTests(VPNRequests, unittest.TestCase):
             ("GET", "/api/method/frappe.core.api.user_invitation.accept_invitation?key=bad", {}, 417),
             ("POST", "/api/method/logout", {}, 200),
             ("GET", "/api/resource/User", {"headers": {"Authorization": "token bad:bad"}}, 401),
+            ("GET", "/corridor-desk-ca.crt", {}, 404),
         ]
         denied = [
             ("GET", "/desk/vpn-device?view=list", {}, 302),
@@ -340,6 +342,13 @@ class MembershipTests(VPNRequests, unittest.TestCase):
                 self.assertEqual((got, logged), (status, (method, path, options, status) in denied))
                 if status == 302:
                     self.assertEqual(location, "/login?" + urlencode({"redirect-to": path}))
+
+        ca = "-----BEGIN CERTIFICATE-----\nY29ycmlkb3I=\n-----END CERTIFICATE-----\n"
+        frappe.db.set_single_value("VPN Network", "desk_ca_certificate", ca)
+        frappe.db.commit()  # HTTP requests use other connections  # nosemgrep
+        with self.http() as client, client.get("/corridor-desk-ca.crt") as response:
+            self.assertEqual((response.status_code, response.mimetype), (200, "application/x-x509-ca-cert"))
+            self.assertEqual(response.text, ca)
 
         key = frappe.generate_hash()
         frappe.cache.set_value(f"one_time_login_key:{key}", ENGINEER, expires_in_sec=600)

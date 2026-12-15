@@ -18,7 +18,8 @@ if TYPE_CHECKING:
     from corridor.corridor.doctype.vpn_network.vpn_network import VPNNetwork
 
 # What a guest may reach: Frappe's sign-in with each of its settings and what its page loads,
-# invitations, Pilot's uptime ping, and the Flow server's callback, which checks its own token.
+# invitations, Pilot's uptime ping, the Flow server's callback, which checks its own token, and the
+# hub's CA certificate.
 GUEST_PATHS = frozenset(
     {
         "/login",
@@ -36,6 +37,7 @@ GUEST_PATHS = frozenset(
         "/api/method/frappe.core.api.user_invitation.accept_invitation",
         "/api/method/ping",
         "/api/method/frappe.flow.daemon.callback.callback",
+        "/corridor-desk-ca.crt",
     }
 )
 GUEST_PATH_PREFIXES = ("/assets/", "/files/")

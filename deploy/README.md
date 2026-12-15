@@ -29,7 +29,7 @@ Browsers treat `http://<hub VPN address>` as insecure, so they hide WebCrypto an
 `corridor-entrance.service` makes the CA in `/var/lib/corridor/ca/` on the hub's first run. The CA carries a name constraint: devices accept it only for the VPN subnet and **Desk Hostname**, never for other sites. The hub renews its 90-day certificate when under 30 days remain.
 
 1. Optional: in public DNS, add `desk.<domain> A <hub VPN address>`, and set **Desk Hostname** on VPN Network. The name works only through the tunnel. Changing it makes a new CA, which every device must trust again.
-2. Each engineer clicks **Download CA Certificate** on their VPN Device form and trusts the file. The form shows its SHA-256 fingerprint: check that the device shows the same one.
+2. Each engineer clicks **Download CA Certificate** on their VPN Device form and trusts the file. The form shows its SHA-256 fingerprint: check that the device shows the same one. The file is also at `https://<site>/corridor-desk-ca.crt` without sign-in, for a device that sees a certificate error after the CA changes.
    - macOS: open the file in Keychain Access, then set **Trust** to **Always Trust**.
    - Windows: open the file, then **Install Certificate** into **Trusted Root Certification Authorities**.
    - iOS: open the file, install the profile in Settings, then turn it on under **General > About > Certificate Trust Settings**.
@@ -79,7 +79,7 @@ frappe.db.commit()
 
 ## Guest requests
 
-Visitors who are not signed in always reach Frappe's sign-in, invitations, `/api/method/ping`, `/assets/` and `/files/`. **Guest Requests** decides the rest. Log, the default, passes them and writes them to `logs/corridor.guest.log`. Deny refuses them. Switch to Deny once the log shows only scanners. To switch back without Desk, set `guest_requests = "Log"` with the console snippet above.
+Visitors who are not signed in always reach Frappe's sign-in, invitations, `/api/method/ping`, `/assets/`, `/files/` and the hub's CA certificate. **Guest Requests** decides the rest. Log, the default, passes them and writes them to `logs/corridor.guest.log`. Deny refuses them. Switch to Deny once the log shows only scanners. To switch back without Desk, set `guest_requests = "Log"` with the console snippet above.
 
 ## Telemetry
 

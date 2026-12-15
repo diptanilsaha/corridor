@@ -357,7 +357,7 @@ class TestVPNNetwork(VPNTestCase):
         device = self.device()
         loaded = self.act(ENGINEER, lambda: frappe.get_doc("VPN Device", device.name))
         loaded.run_method("onload")
-        self.assertEqual(loaded.get_onload().get("ca"), {"certificate": ca, "fingerprint": fingerprint})
+        self.assertEqual(loaded.get_onload().get("ca_fingerprint"), fingerprint)
         self.assertEqual(network().get_desk_url(), f"http://{self.hub.address}")
 
         revision = self.revision()

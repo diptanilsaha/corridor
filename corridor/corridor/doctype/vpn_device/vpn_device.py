@@ -34,10 +34,8 @@ class VPNDevice(VPNMember):
         network = self.load_locked()
         if network.hub:
             self.set_onload("configuration", network.get_configuration(self))
-        if network.desk_ca_certificate:
-            self.set_onload(
-                "ca", {"certificate": network.desk_ca_certificate, "fingerprint": network.desk_ca_fingerprint}
-            )
+        if network.desk_ca_fingerprint:
+            self.set_onload("ca_fingerprint", network.desk_ca_fingerprint)
 
 
 def on_doctype_update():
