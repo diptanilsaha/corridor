@@ -297,6 +297,110 @@ class MembershipTests(VPNRequests, unittest.TestCase):
         self.act("Administrator", end_sessions)
         self.assertEqual(self.session_ids(ENGINEER), {after})
 
+    def test_ending_onboarding_sessions_takes_the_same_queries_for_more_engineers(self):
+        self.save_network(actor="Administrator", vpn_only_desk=1, onboarding_minutes=30)
+
+        def count_queries():
+            frappe.db.commit()  # act starts with a rollback  # nosemgrep
+            with patch.object(frappe.db, "sql", wraps=frappe.db.sql) as sql:
+                self.act(
+                    "Administrator",
+                    lambda: RequestCheck(frappe.get_doc("VPN Network")).end_onboarding_sessions(),
+                )
+            return sql.call_count
+
+        def end_sessions():
+            frappe.db.delete("Sessions", {"sid": ("in", sids)})
+            frappe.db.commit()  # nosemgrep
+
+        counts, sids = [], []
+        self.addCleanup(end_sessions)
+        for public_key, engineer in ((key(5), ENGINEER), (key(6), OTHER)):
+            device = self.device(public_key, actor=engineer)
+            frappe.db.set_value(
+                "VPN Device", device.name, "creation", add_to_date(now_datetime(), minutes=-40)
+            )
+            sids.append(self.add_session(engineer))
+            counts.append(count_queries())
+        self.assertEqual(counts[0], counts[1])
+        self.assertIn(sids[1], self.session_ids(OTHER))
+
+    def test_a_resend_after_a_cancel_elsewhere_sends_nothing(self):
+        """MariaDB keeps a transaction's first snapshot for plain reads, so resend must lock the invitation."""
+        from corridor.corridor.invitations import Invitations
+
+        email = f"vpn-race-{frappe.generate_hash(length=6)}@example.test"
+        mail = "frappe.core.doctype.user_invitation.user_invitation.UserInvitation.send_invitation_mail"
+        with patch(mail):
+            self.call(MANAGER, "VPN Network", "VPN Network", "invite_engineers", emails=email)
+        name = frappe.db.get_value("User Invitation", {"email": email})  # this read fixes the snapshot
+
+        def cancel():
+            frappe.init(SITE, sites_path=SITES)
+            frappe.connect()
+            try:
+                with patch("frappe.sendmail"):
+                    self.call(MANAGER, "VPN Network", "VPN Network", "cancel_invitation", invitation=name)
+            finally:
+                frappe.destroy()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(cancel).result(timeout=30)
+        self.assertEqual(frappe.db.get_value("User Invitation", name, "status"), "Pending")
+        with patch(mail) as resent, self.assertRaises(frappe.ValidationError):
+            Invitations.resend(name)
+        resent.assert_not_called()
+
+    def test_a_cancel_waits_for_a_resend_in_progress(self):
+        email = f"vpn-race-{frappe.generate_hash(length=6)}@example.test"
+        mail = "frappe.core.doctype.user_invitation.user_invitation.UserInvitation.send_invitation_mail"
+        with patch(mail):
+            self.call(MANAGER, "VPN Network", "VPN Network", "invite_engineers", emails=email)
+        name = frappe.db.get_value("User Invitation", {"email": email})
+        sending, release = Event(), Event()
+
+        def send(*args, **kwargs):
+            sending.set()
+            release.wait(timeout=20)
+
+        def run(method):
+            frappe.init(SITE, sites_path=SITES)
+            frappe.connect()
+            try:
+                self.call(MANAGER, "VPN Network", "VPN Network", method, invitation=name)
+            finally:
+                frappe.destroy()
+
+        with (
+            patch(mail, side_effect=send) as resent,
+            patch("frappe.sendmail"),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            resend = pool.submit(run, "resend_invitation")
+            self.assertTrue(sending.wait(timeout=20))
+            cancel = pool.submit(run, "cancel_invitation")
+            time.sleep(1)
+            self.assertFalse(cancel.done())
+            release.set()
+            resend.result(timeout=30)
+            cancel.result(timeout=30)
+        resent.assert_called_once()
+        frappe.db.rollback()
+        self.assertEqual(frappe.db.get_value("User Invitation", name, "status"), "Cancelled")
+
+    def test_teardown_fails_while_jobs_stay_active(self):
+        try:
+            with (
+                patch(f"{__name__}.get_jobs", return_value={SITE: ["job"]}),
+                patch("time.sleep") as sleep,
+                self.assertRaisesRegex(AssertionError, "Jobs still active"),
+            ):
+                type(self).tearDownClass()
+        finally:
+            frappe.init(SITE, sites_path=SITES)
+            frappe.connect()
+        self.assertEqual(sleep.call_count, 60)
+
     @staticmethod
     def add_session(user, minutes_ago=0):
         sid = frappe.generate_hash()
@@ -343,7 +447,7 @@ class MembershipTests(VPNRequests, unittest.TestCase):
         members = Membership.load(VPNNetwork.load_locked()).members
         self.assertNotIn(device.name, members)
 
-    def test_a_refused_role_change_saves_nothing(self):
+    def test_a_refused_role_change_or_enable_saves_nothing(self):
         atlas = self.server(SPOKE, key(2), label="atlas")
         self.device()
         self.grant(atlas.name)
@@ -362,6 +466,18 @@ class MembershipTests(VPNRequests, unittest.TestCase):
         self.assertEqual(self.revision(), revision)
         self.update("User", ENGINEER, actor="Administrator", roles=role)
         self.assertNotIn(sid, self.session_ids(ENGINEER))
+        self.assertGreater(self.revision(), revision)
+
+        self.update("User", ENGINEER, actor="Administrator", enabled=0)
+        revision = self.revision()
+        with (
+            patch("corridor.corridor.membership.MAX_ACCESS_RULES", 0),
+            self.assertRaisesRegex(frappe.ValidationError, "over the 0 it accepts"),
+        ):
+            self.update("User", ENGINEER, actor="Administrator", enabled=1)
+        self.assertEqual(frappe.db.get_value("User", ENGINEER, "enabled"), 0)
+        self.assertEqual(self.revision(), revision)
+        self.update("User", ENGINEER, actor="Administrator", enabled=1)
         self.assertGreater(self.revision(), revision)
 
     @staticmethod

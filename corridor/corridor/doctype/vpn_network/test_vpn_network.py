@@ -256,6 +256,18 @@ class TestVPNNetwork(VPNTestCase):
         with self.assertRaises(frappe.ValidationError):
             self.save_network(subnet="100.100.0.0/20")
 
+    def test_a_returning_role_checks_access_rules_only_with_access_control(self):
+        self.device()
+        for access_control in (0, 1):
+            self.save_network(access_control=access_control)
+            self.update("User", ENGINEER, actor="Administrator", roles=[])
+            with (
+                self.subTest(access_control=access_control),
+                patch.object(Membership, "validate_access_rules") as validate,
+            ):
+                self.update("User", ENGINEER, actor="Administrator", roles=[{"role": ROLES[ENGINEER]}])
+                self.assertEqual(validate.call_count, access_control)
+
     def test_managers_invite_engineers(self):
         email = f"vpn-invited-{frappe.generate_hash(length=8)}@example.test"
 
