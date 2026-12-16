@@ -180,7 +180,7 @@ class VPNServer(VPNMember):
         user.save(ignore_permissions=True)
         return f"{user.api_key}:{secret}"
 
-    @frappe.whitelist(methods=["POST"])
+    @frappe.whitelist(allow_website_user=True, methods=["POST"])
     def enroll(self, public_key: str, hub: bool = False, addresses: list[str] | None = None) -> dict:
         """Accept the host's public key once, before the window closes, and replace its token. The first
         server enrolls as the hub; a manager then sets it as the network's hub."""
@@ -214,7 +214,7 @@ class VPNServer(VPNMember):
             frappe.throw(_("Expected the hub's public addresses"))
         frappe.cache.set_value(HUB_ADDRESSES.format(self.name), addresses, expires_in_sec=7 * 24 * 3600)
 
-    @frappe.whitelist(methods=["GET"])
+    @frappe.whitelist(allow_website_user=True, methods=["GET"])
     def agent(self):
         """This app's host.py, for its own host to enroll or upgrade."""
         self.check_permission("agent")
@@ -240,12 +240,12 @@ class VPNServer(VPNMember):
         )
         self.issue_token()
 
-    @frappe.whitelist(methods=["POST"])
+    @frappe.whitelist(allow_website_user=True, methods=["POST"])
     def get_configuration(self) -> dict:
         self.check_permission("agent")
         return self.load_locked().get_configuration(self)
 
-    @frappe.whitelist(methods=["POST"])
+    @frappe.whitelist(allow_website_user=True, methods=["POST"])
     def report(
         self,
         revision: int,
