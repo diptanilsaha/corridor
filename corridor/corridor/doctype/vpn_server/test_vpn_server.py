@@ -161,7 +161,6 @@ class TestVPNServer(VPNTestCase):
         self.assertEqual(frappe.db.get_value("VPN Server", server.name, "status"), "Not Enrolled")
 
     def test_enrollment_command_needs_the_sites_https_address(self):
-        """Never the request's host: managers may work at the hub's VPN address over HTTP."""
         server = self.new_server()
         for host_name in ("http://vpn.example.test", None):
             with self.subTest(host_name=host_name), patch.dict(frappe.conf, {"host_name": host_name}):
@@ -174,7 +173,6 @@ class TestVPNServer(VPNTestCase):
         self.assertIn("--url 'https://[2001:db8::1]' --server", command)
 
     def test_the_first_server_enrolls_as_the_hub(self):
-        """Until the network has a hub, the command enrolls the server as one, woken by this site."""
         frappe.db.set_single_value("VPN Network", "hub", None)
         server = self.new_server(label="hub-2")
         command = self.enrollment(server.name)["command"]
@@ -203,7 +201,6 @@ class TestVPNServer(VPNTestCase):
             addresses=["203.0.113.10"],
         )
         self.assertEqual(set(result), {"subnet", "address", "token"})
-        # No hub computes statuses yet, so enrollment sets it.
         self.assertEqual(frappe.db.get_value("VPN Server", server.name, "status"), "Pending")
 
         spoke = self.new_server(label="atlas")

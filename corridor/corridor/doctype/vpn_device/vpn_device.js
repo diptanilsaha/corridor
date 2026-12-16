@@ -10,7 +10,6 @@ frappe.ui.form.on("VPN Device", {
 	},
 });
 
-// The private key exists only in this page until the file is downloaded; the app never sees it.
 class VPNDeviceForm {
 	constructor(frm) {
 		this.frm = frm;
@@ -28,10 +27,12 @@ class VPNDeviceForm {
 
 	async before_save() {
 		const frm = this.frm;
-		// Keys from a failed save, or another device, do not match this public key.
 		if (frm.vpn_keys?.public_key !== frm.doc.public_key) frm.vpn_keys = null;
 		// A disabled device gets no configuration, so a private key made here would be lost.
-		if (!frm.doc.enabled && (!frm.doc.public_key || frm.vpn_keys)) {
+		if (!frm.doc.enabled && frm.vpn_keys) {
+			frappe.throw(__("Keep this tab open. Enable the device and save again to download its configuration."));
+		}
+		if (!frm.doc.enabled && !frm.doc.public_key) {
 			frappe.throw(__("Enable the device to make its keys, or enter its WireGuard public key."));
 		}
 		if (!frm.doc.public_key) {

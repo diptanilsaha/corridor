@@ -1,3 +1,4 @@
+import hmac
 import ipaddress
 import logging
 from typing import TYPE_CHECKING
@@ -18,9 +19,7 @@ from corridor.host import WireGuard
 if TYPE_CHECKING:
     from corridor.corridor.doctype.vpn_network.vpn_network import VPNNetwork
 
-# What a guest may reach: Frappe's sign-in with each of its settings and what its page loads,
-# invitations, Pilot's uptime ping, the Flow server's callback, which checks its own token, and the
-# hub's CA certificate.
+# The Flow server's callback checks its own token.
 GUEST_PATHS = frozenset(
     {
         "/login",
@@ -42,19 +41,17 @@ GUEST_PATHS = frozenset(
     }
 )
 GUEST_PATH_PREFIXES = ("/assets/", "/files/")
-# What VPN-only staff reach off the VPN: the page that sends them there, and sign-out.
 OFF_VPN_PATHS = frozenset({"/use-vpn", "/logout"})
 # A connected device handshakes about every 2 minutes, and the hub reports it within a minute or so.
 CONNECTED_MINUTES = 4
-# The realtime server checks sessions through these, from the server, not over the VPN.
+# The realtime server checks sockets through these with its shared secret, from the server, so a
+# request's address cannot show whether the socket came over the VPN.
 REALTIME_PATHS = frozenset(
     {"/api/method/frappe.realtime.get_user_info", "/api/method/frappe.realtime.has_permission"}
 )
 
 
 class RequestCheck:
-    """Runs before Frappe handles each request, and ends the sessions VPN-Only Desk no longer allows."""
-
     def __init__(self, network: "VPNNetwork"):
         self.network = network
 
@@ -73,9 +70,9 @@ class RequestCheck:
 
     def check_staff(self, user: str):
         if self.is_request_over_vpn and not frappe.cache.get_value(ENTRANCE_SEEN):
-            frappe.cache.set_value(ENTRANCE_SEEN, 1)  # for the setup checklist
+            frappe.cache.set_value(ENTRANCE_SEEN, 1)
         path = self.get_request_path()
-        if path in REALTIME_PATHS or path in OFF_VPN_PATHS or self.is_open_path(path):
+        if path in OFF_VPN_PATHS or self.is_open_path(path) or self.is_realtime_session_check(path):
             return
         if not self.is_vpn_required(user) or self.is_request_over_vpn:
             return
@@ -83,6 +80,19 @@ class RequestCheck:
         if request.method in ("GET", "HEAD") and not path.startswith("/api/"):
             abort(redirect("/use-vpn?" + urlencode({"redirect-to": request.full_path.rstrip("?")})))
         raise frappe.PermissionError(_("Use the VPN to reach this site"))
+
+    @staticmethod
+    def is_realtime_session_check(path: str) -> bool:
+        """Sessions start only over the VPN for staff who need it, so a session is trusted here. An API
+        token can be used from anywhere, so it is not."""
+        from frappe.realtime import get_socketio_secret
+
+        secret = frappe.get_request_header("X-Frappe-Socket-Secret") or ""
+        return (
+            path in REALTIME_PATHS
+            and not frappe.get_request_header("Authorization")
+            and hmac.compare_digest(secret.encode(), get_socketio_secret().encode())
+        )
 
     @staticmethod
     def is_open_path(path: str) -> bool:
@@ -160,8 +170,13 @@ class RequestCheck:
 
     @staticmethod
     def get_local_path(path: str | None) -> str | None:
-        """A path on this host. Browsers read "//x" and "/\\x" as another host."""
-        if isinstance(path, str) and path.startswith("/") and not path.startswith(("//", "/\\")):
+        """A path on this host. Browsers read "//x" and "/\\x" as another host, and drop tabs and newlines."""
+        if (
+            isinstance(path, str)
+            and path.startswith("/")
+            and not path.startswith(("//", "/\\"))
+            and not any(character in path for character in "\t\r\n")
+        ):
             return path
         return None
 
@@ -200,11 +215,14 @@ class RequestCheck:
 
         if not self.network.vpn_only_desk:
             return
-        device, sessions = DocType("VPN Device"), DocType("Sessions")
+        device, sessions, users = DocType("VPN Device"), DocType("Sessions"), DocType("User")
+        # Past the window, VPN-Only Desk holds every System User, so no per-user check is needed.
         firsts = (
             frappe.qb.from_(device)
+            .join(users)
+            .on(users.name == device.owner)
             .select(device.owner, Min(device.creation))
-            # Only owners signed in now, so the job stays small however many devices exist.
+            .where(users.user_type == "System User")
             .where(device.owner.isin(frappe.qb.from_(sessions).select(sessions.user).distinct()))
             .groupby(device.owner)
         )
@@ -213,11 +231,10 @@ class RequestCheck:
             end = add_to_date(first, minutes=cint(self.network.onboarding_minutes))
             if end < now_datetime():
                 ends[user] = end
-        staff = [user for user in ends if self.is_vpn_required(user)]
-        if not staff:
+        if not ends:
             return
         query = frappe.qb.from_(sessions).select(sessions.sid, sessions.user, sessions.sessiondata)
-        for sid, user, data in query.where(sessions.user.isin(staff)).run():
+        for sid, user, data in query.where(sessions.user.isin(list(ends))).run():
             started = frappe.parse_json(data).get("creation")  # get_datetime(None) is now
             if not started or get_datetime(started) < ends[user]:
                 delete_session(sid_hash=sid, user=user, reason="Onboarding window ended")

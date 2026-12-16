@@ -6,7 +6,6 @@
 -- style: Line
 -- is_key_chart: 1
 -- sort_order: 10
--- Spokes keep their tunnel alive, so a gap between the server lines is a server cut off.
 SELECT toStartOfInterval(s.ts, toIntervalSecond({step:UInt32})) AS ts,
        concat(if(s.metric = 'corridor_peers_connected', 'Connected ', 'All '), s.labels['kind'], 's') AS series,
        avg(s.value) AS value

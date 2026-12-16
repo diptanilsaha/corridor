@@ -36,7 +36,6 @@ def key(byte):
 
 
 def root_owned(config):
-    """Make only `config` look root-owned; other paths keep their real metadata."""
     real = Path.stat
 
     def stat(path, *args, **kwargs):
@@ -163,14 +162,12 @@ class UpdateTests(unittest.TestCase):
                 Host.accept_revision(path, revision, digest)
         Host.accept_revision(path, 4, "four")
         self.assertEqual(json.loads(path.read_text())["revision"], 4)
-        # A restart that fetches an older snapshot neither applies nor reports it.
         with self.assertRaises(ValueError):
             self.update()
         self.applied.assert_not_called()
         self.reported.assert_not_called()
 
     def apply(self, *rows, host=None, snapshot=SNAPSHOT):
-        """Apply over live `wg show` rows of (key, allowed IPs, endpoint, keepalive)."""
         columns = ["\n".join(f"{row[0]}\t{row[i]}" for row in rows) for i in (1, 2, 3)]
         with (
             patch.object(WireGuard, "show", side_effect=[(host or self.host).public_key, *columns]),
@@ -184,7 +181,7 @@ class UpdateTests(unittest.TestCase):
     def test_port_lists_are_merged_and_bounded(self):
         self.assertEqual(WireGuard.parse_ports(""), "")
         self.assertEqual(WireGuard.parse_ports(" 443, 22,8003-8010,8000-8005,23"), "22-23,443,8000-8010")
-        self.assertEqual(WireGuard.parse_ports("  "), "")  # only an empty value means all ports
+        self.assertEqual(WireGuard.parse_ports("  "), "")
         for ports in ("0", "65536", "22-21", "ssh", "22;", None, ", ,", "22-", "22,,443", "22,"):
             with self.subTest(ports=ports), self.assertRaises((TypeError, ValueError)):
                 WireGuard.parse_ports(ports)
@@ -320,11 +317,15 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(self.reported.call_args.kwargs["entrance"], served)
         written = (self.state / "desk.json").stat().st_mtime_ns
         self.update(snapshot=snapshot)
-        self.assertEqual(
-            (self.state / "desk.json").stat().st_mtime_ns, written
-        )  # the path unit sees changes only
+        self.assertEqual((self.state / "desk.json").stat().st_mtime_ns, written)
         self.update(snapshot=dict(SNAPSHOT, revision=4))
         self.assertEqual(json.loads((self.state / "desk.json").read_text()), {"name": None, "https": False})
+        (self.state / "desk.json").write_bytes(b"\xff")
+        self.update(snapshot=dict(SNAPSHOT, revision=5))
+        self.assertEqual(json.loads((self.state / "desk.json").read_text()), {"name": None, "https": False})
+        (self.state / "entrance.json").write_text('{"https": true}')
+        self.update(snapshot=dict(SNAPSHOT, revision=6))
+        self.assertIsNone(self.reported.call_args.kwargs["entrance"])
 
     def test_a_second_update_stops_while_one_runs(self):
         fetch = Mock()
@@ -397,7 +398,6 @@ class UpdateTests(unittest.TestCase):
 
     def test_a_wake_during_a_run_runs_it_again(self):
         """systemd drops a wake that comes while the agent runs."""
-        # Each run reads the wake file before, in its report, and after: it changed during the first.
         wakes = iter([1, 1, 2, 2, 2, 2])
         with patch.object(Host, "get_wake_time_nanoseconds", side_effect=lambda: next(wakes)):
             self.update()
@@ -519,13 +519,11 @@ class InstallerTests(unittest.TestCase):
             self.addCleanup(patcher.stop)
         self.root = root
         self.entrance = root / "nginx" / "corridor-desk.conf"
-        # Tools found at these paths are installed: an existing file stands in for each.
         tools = (("NGINX", sys.executable), ("WG", sys.executable), ("NFT", sys.executable))
         for attribute, value in (("ENTRANCE", self.entrance), ("OPENSSL", "openssl"), *tools):
             patcher = patch.object(agent, attribute, value)
             patcher.start()
             self.addCleanup(patcher.stop)
-        # The hub runs the bench, whose sites folder holds the wake file and Pilot's ports.
         self.bench = root / "bench"
         (self.bench / "sites").mkdir(parents=True)
         (self.bench / "sites" / "common_site_config.json").write_text('{"socketio_port": 9100}')
@@ -537,7 +535,7 @@ class InstallerTests(unittest.TestCase):
             self.commands.append(command)
             if command[0] == "openssl" and self.openssl_error:
                 raise subprocess.CalledProcessError(1, command, stderr=self.openssl_error)
-            if command[0] == "openssl":  # the real one makes the hub's CA and certificate
+            if command[0] == "openssl":
                 return subprocess.run([OPENSSL, *command[1:]], capture_output=True, text=True, check=check)
             output = {"genkey": "private-key", "pubkey": key(5)}.get(
                 command[1] if len(command) > 1 else "", ""
@@ -663,9 +661,8 @@ class InstallerTests(unittest.TestCase):
         entrance_path = (self.paths["units"] / "corridor-entrance.path").read_text()
         self.assertIn("PathChanged=/var/lib/corridor/desk.json\n", entrance_path)
         self.assertIn(("/usr/bin/systemctl", "restart", "corridor-entrance.timer"), self.commands)
-        self.assertIn("StartLimitIntervalSec=0\n", service)  # a burst of wakes must not stop the path unit
+        self.assertIn("StartLimitIntervalSec=0\n", service)
         self.assertIn(("/usr/bin/systemctl", "restart", "corridor-update.path"), self.commands)
-        # Forwarding, then the firewall with this network's subnet, loaded before the tunnel comes up.
         self.assertIn("net.ipv4.ip_forward=1\n", (self.paths["sysctl"] / "90-corridor.conf").read_text())
         firewall = (self.paths["config"] / "hub.nft").read_text()
         self.assertIn(
@@ -682,7 +679,6 @@ class InstallerTests(unittest.TestCase):
         self.assertLess(
             firewall_on, self.commands.index(("/usr/bin/systemctl", "enable", "--now", "wg-quick@cor0"))
         )
-        # The VPN Desk entrance, from this host's own values, checked by nginx before it reloads.
         entrance = self.entrance.read_text()
         for line in (
             "listen 100.100.64.7:80;",
@@ -699,9 +695,11 @@ class InstallerTests(unittest.TestCase):
         )
 
     def test_enroll_installs_missing_tools_with_apt_first(self):
-        missing = {"WG": "/nonexistent/wg", "NFT": "/nonexistent/nft", "APT_GET": sys.executable}
+        missing = {"WG": "/nonexistent/wg", "NFT": "/nonexistent/nft", "PING": "/nonexistent/ping"}
+        missing["APT_GET"] = sys.executable
         apt = ("/usr/bin/env", "DEBIAN_FRONTEND=noninteractive", sys.executable)
-        for hub, packages in ((False, ("wireguard-tools",)), (True, ("wireguard-tools", "nftables"))):
+        spoke, hub_packages = ("wireguard-tools", "iputils-ping"), ("wireguard-tools", "nftables")
+        for hub, packages in ((False, spoke), (True, hub_packages)):
             with self.subTest(hub=hub), patch.multiple(agent, **missing):
                 self.commands.clear()
                 with (
@@ -855,7 +853,7 @@ class InstallerTests(unittest.TestCase):
         entrance = self.entrance.read_text()
         state = self.root / "state" / "ca"
         for line in (
-            "return 301 https://100.100.64.1$request_uri;",
+            "return 302 https://100.100.64.1$request_uri;",
             "listen 100.100.64.1:443 ssl http2;",
             f"ssl_certificate {state}/desk.crt;",
             f"ssl_certificate_key {state}/desk.key;",
@@ -872,14 +870,14 @@ class InstallerTests(unittest.TestCase):
 
         named = self.serve("desk.example.test", https=True)
         self.assertEqual(named["name"], "desk.example.test")
-        self.assertNotEqual(named["ca_fingerprint"], served["ca_fingerprint"])  # the constraint names it
+        self.assertNotEqual(named["ca_fingerprint"], served["ca_fingerprint"])
         self.assertIn("DNS:desk.example.test", self.certificate("ca.crt"))
         # GnuTLS checks a subject CN against the DNS constraint, so the names are in a critical SAN alone.
         certificate = self.certificate("desk.crt")
         self.assertIn("Subject: \n", certificate)
         self.assertIn("Subject Alternative Name: critical", certificate)
         self.assertIn("IP Address:100.100.64.1, DNS:desk.example.test", certificate)
-        self.assertIn("return 301 https://desk.example.test$request_uri;", self.entrance.read_text())
+        self.assertIn("return 302 https://desk.example.test$request_uri;", self.entrance.read_text())
         verify = subprocess.run(
             [OPENSSL, "verify", "-CAfile", state / "ca.crt", state / "desk.crt"],
             check=False,
@@ -898,7 +896,7 @@ class InstallerTests(unittest.TestCase):
         with patch.object(agent, "RENEW_DAYS", 91):
             renewed = self.serve(None, https=True)
         self.assertNotEqual(self.certificate("desk.crt"), before)
-        self.assertEqual((self.root / "state" / "ca" / "desk.key").read_bytes(), key)  # one file moves
+        self.assertEqual((self.root / "state" / "ca" / "desk.key").read_bytes(), key)
         self.assertEqual(renewed["ca_fingerprint"], first["ca_fingerprint"])
 
     def test_a_certificate_failure_keeps_http(self):
@@ -915,8 +913,15 @@ class InstallerTests(unittest.TestCase):
         served = self.serve("desk.example.test", https=True)
         state = self.root / "state"
         ca = state / "ca"
-        damage = {ca / "ca.json": ('{"name": "desk.exa', "{}", None), ca / "ca.key": (None,)}
-        damage[state / "desk.json"] = ('{"name": "desk.exa', '{"name": null}', "[]", None)
+        other = subprocess.run(
+            [OPENSSL, "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        damage = {ca / "ca.json": ('{"name": "desk.exa', "{}", None), ca / "ca.key": (None, "", other)}
+        damage[ca / "ca.crt"] = ("", "-----BEGIN CERTIFICATE-----\n")
+        damage[state / "desk.json"] = ('{"name": "desk.exa', '{"name": null}', "[]", "{}", None)
         for path, contents in damage.items():
             saved = path.read_text()
             for text in contents:
@@ -925,14 +930,16 @@ class InstallerTests(unittest.TestCase):
                     with self.assertRaises(agent.MissingRequirement) as raised:
                         Entrance(self.hub_config(subnet="100.100.64.0/24"), state).serve()
                     self.assertEqual(Entrance.get_served(state), {**served, "error": str(raised.exception)})
+                    if path.parent == ca:
+                        self.assertIn("Restore", str(raised.exception))
                     self.assertIn("listen 100.100.64.1:443", self.entrance.read_text())
             path.write_text(saved)
         self.assertEqual(
             self.serve("desk.example.test", https=True)["ca_fingerprint"], served["ca_fingerprint"]
         )
         (state / "entrance.json").write_text("{")
-        self.assertIsNone(Entrance.get_served(state))  # the report still goes out
-        shutil.rmtree(ca)  # removing the whole CA starts over
+        self.assertIsNone(Entrance.get_served(state))
+        shutil.rmtree(ca)
         self.assertNotEqual(self.serve("desk.example.test")["ca_fingerprint"], served["ca_fingerprint"])
 
     @unittest.skipUnless(OPENSSL, "needs openssl")
@@ -959,9 +966,32 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(((ca / "desk.key").read_bytes(), (ca / "desk.crt").read_bytes()), pair)
         self.assertIn("listen 100.100.64.1:443", self.entrance.read_text())
 
+        with patch.object(WireGuard, "execute", failure), patch.object(agent, "RENEW_DAYS", 91):
+            fallback = self.serve(None)
+        self.assertEqual(fallback, {**served, "https": False, "error": error})
+        self.assertNotIn("443", self.entrance.read_text())
+
+    @unittest.skipUnless(OPENSSL, "needs openssl")
+    def test_a_failed_hostname_change_keeps_the_working_pair(self):
+        served = self.serve("desk.example.test", https=True)
+        ca = self.root / "state" / "ca"
+        files = {name: (ca / name).read_bytes() for name in ("ca.json", "ca.crt", "desk.crt", "desk.key")}
+        entrance = self.entrance.read_text()
+
+        def failure(_, *command, **kwargs):
+            if command[:2] == ("openssl", "req"):
+                raise subprocess.CalledProcessError(1, command, stderr="req: interrupted\n")
+            return execute(_, *command, **kwargs)
+
+        execute = WireGuard.execute
+        with patch.object(WireGuard, "execute", failure), self.assertRaises(subprocess.CalledProcessError):
+            self.serve("new.example.test", https=True)
+        self.assertEqual({name: (ca / name).read_bytes() for name in files}, files)
+        self.assertEqual(self.entrance.read_text(), entrance)
+        self.assertEqual(Entrance.get_served(self.root / "state")["name"], served["name"])
+
     @unittest.skipUnless(OPENSSL, "needs openssl")
     def test_the_entrance_reports_a_failed_nginx_reload(self):
-        """The first run reports the error alone. Later, nginx keeps serving what it served before."""
 
         def reload_fails(_, *command, **kwargs):
             if command[:2] == ("/usr/bin/systemctl", "reload"):
@@ -978,13 +1008,16 @@ class InstallerTests(unittest.TestCase):
                 self.serve(None, https=https)
             self.assertEqual(Entrance.get_served(self.root / "state")["error"], error)
             self.assertFalse(Entrance.get_served(self.root / "state")["https"])
+            self.assertFalse(self.entrance.exists())
         served = self.serve(None, https=True)
+        before = self.entrance.read_bytes()
         with (
             patch.object(WireGuard, "execute", reload_fails),
             self.assertRaises(subprocess.CalledProcessError),
         ):
             self.serve(None)
         self.assertEqual(Entrance.get_served(self.root / "state"), {**served, "error": error})
+        self.assertEqual(self.entrance.read_bytes(), before)
 
     def test_the_entrance_reports_an_nginx_rejection(self):
         self.nginx_test = 1

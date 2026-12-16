@@ -30,10 +30,8 @@ class VPNNetworkForm {
 			.then((steps) => this.show_setup(steps));
 	}
 
-	// Steps run in order: the first open one shows what to do, later ones wait. Hidden once all are done.
 	show_setup(steps) {
 		const frm = this.frm;
-		// The hub's and its certificate's problems stay in view after setup too.
 		const { problem } = steps.find((step) => step.key === "agent");
 		const { certificate_problem } = steps.find((step) => step.key === "entrance");
 		const warnings = [];
@@ -186,7 +184,6 @@ class VPNNetworkForm {
 		);
 	}
 
-	// Frappe keeps no link from an invitation to its email, so this is the latest email to the address.
 	static get_mail_state(mail) {
 		if (!mail?.mail) return __("no email found");
 		if (mail.mail === "Sent") return __("latest email to this address sent");

@@ -7,8 +7,6 @@ from corridor.host import WireGuard
 
 
 class VPNAccess(Document):
-    """Lets one engineer's devices reach one server while access control is on."""
-
     # begin: auto-generated types
     # This code is auto-generated. Do not modify anything in this block.
 

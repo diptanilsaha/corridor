@@ -7,7 +7,7 @@ Engineer devices --WireGuard--> Hub --WireGuard--> Servers (Central, Atlas, Carg
 ```
 
 - The app runs on the hub and owns membership. It never sees a private key and needs no sudo.
-- Every host runs `host.py` as root. It fetches its configuration, applies it to `cor0` and reports back. On the hub it runs at once after each change, and every minute on all hosts.
+- Every host runs `host.py` as root. It fetches its configuration, applies it to `cor0` and reports back. On the hub it runs at once after each change, and on all hosts about a minute after each run.
 - Revoking a member takes effect when the hub applies it.
 - The VPN adds reachability only. Services keep their own login.
 
@@ -38,7 +38,9 @@ Engineer devices --WireGuard--> Hub --WireGuard--> Servers (Central, Atlas, Carg
 | VPN Engineer | Manage their own devices |
 | VPN Host | Fetch its server's configuration and report, through the `agent` right on its VPN Server. One user per server |
 
-The hub allows servers to reach each other and devices to reach servers. Nothing opens a connection to a device. With **Access Control** on, a device reaches only the servers granted in VPN Access. The network holds one hub and up to 10,000 other members. With **Access Control** on, the hub holds up to 1,000 rules, and each grant adds a rule per device of its engineer. Every forwarded packet checks the rules in order, so more would slow the hub. Desk refuses a change that adds rules past it. Removing grants or devices always works.
+The hub allows servers to reach each other and devices to reach servers. Nothing opens a connection to a device. With **Access Control** on, a device reaches only the servers granted in VPN Access. The network holds one hub and up to 10,000 other members.
+
+With **Access Control** on, the hub holds up to 1,000 rules, and each grant adds a rule per device of its engineer. Every forwarded packet checks the rules in order, so more would slow the hub. Desk refuses a change that adds rules past it. Removing grants or devices always works.
 
 ## Install
 
@@ -49,9 +51,11 @@ The hub allows servers to reach each other and devices to reach servers. Nothing
 
 ## Tests
 
+Both commands wipe VPN records. Use a throwaway site with `corridor_test_site: 1`, and for the second set `VPN_TEST_SITE` and an absolute `VPN_TEST_SITES_PATH`.
+
 ```sh
 bench --site <test site> run-tests --app corridor
 (cd sites && PYTHONPATH=../apps/corridor/tests ../env/bin/python -m unittest test_host test_network test_requests)
 ```
 
-The first runs the DocType tests. The second runs from the bench folder, and runs the tests that need real HTTP and several connections. Set `VPN_TEST_SITE` and an absolute `VPN_TEST_SITES_PATH` to a throwaway site with `corridor_test_site: 1`; both wipe VPN records. The host agent tests need no site.
+The first runs the DocType tests. The second runs from the bench folder, and runs the tests that need real HTTP and several connections. The host agent tests need no site.

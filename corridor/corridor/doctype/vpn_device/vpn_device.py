@@ -5,8 +5,6 @@ from corridor.corridor.doctype.vpn_network.vpn_network import VPNMember
 
 
 class VPNDevice(VPNMember):
-    """An engineer's device. The engineer who creates it owns it."""
-
     # begin: auto-generated types
     # This code is auto-generated. Do not modify anything in this block.
 

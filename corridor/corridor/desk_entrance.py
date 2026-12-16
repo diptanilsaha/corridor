@@ -1,3 +1,4 @@
+import ipaddress
 import re
 from datetime import date
 from typing import TYPE_CHECKING
@@ -16,7 +17,6 @@ if TYPE_CHECKING:
 
     from corridor.corridor.doctype.vpn_network.vpn_network import VPNNetwork
 
-# The hub's reports set these. Saving the form keeps their stored values.
 REPORTED_FIELDS = (
     "desk_https",
     "desk_served_name",
@@ -28,8 +28,6 @@ REPORTED_FIELDS = (
 
 
 class DeskEntrance:
-    """Desk through the hub's VPN entrance: the settings on VPN Network, and what the hub reports it serves."""
-
     def __init__(self, network: "VPNNetwork"):
         self.network = network
 
@@ -52,8 +50,6 @@ class DeskEntrance:
             frappe.throw(_("Upgrade the hub's agent first: older agents refuse these settings"))
 
     def get_url(self) -> str | None:
-        """HTTPS once the hub reports that it serves it for the current Desk Hostname. A changed name waits
-        for the hub's next report."""
         network = self.network
         address = frappe.db.get_value("VPN Server", network.hub, "address") if network.hub else None
         if self.is_https_served:
@@ -71,8 +67,7 @@ class DeskEntrance:
             and getdate(network.desk_certificate_expires) >= getdate()
         )
 
-    @property
-    def certificate_problem(self) -> str | None:
+    def get_certificate_problem(self) -> str | None:
         network = self.network
         if network.desk_certificate_error:
             return _("The hub's Desk entrance has a problem: {0}").format(network.desk_certificate_error)
@@ -88,7 +83,6 @@ class DeskEntrance:
         return None
 
     def record(self, entrance: dict):
-        """Store what the hub's entrance serves. The hub reports every minute, so only changes are written."""
         network = self.network
         values = {
             "desk_https": int(entrance["https"]),
@@ -107,12 +101,12 @@ class DeskEntrance:
             network.db_set(changed, update_modified=False)
 
     @staticmethod
-    def is_report(entrance: dict) -> bool:
+    def is_report(entrance: dict, subnet: str) -> bool:
         if set(entrance) != set(ENTRANCE_FIELDS):
             return False
         name, expires, error = entrance["name"], entrance["expires"], entrance["error"]
         if not isinstance(entrance["https"], bool) or not DeskEntrance.is_ca(
-            entrance["ca_certificate"], entrance["ca_fingerprint"]
+            entrance["ca_certificate"], entrance["ca_fingerprint"], subnet
         ):
             return False
         if entrance["https"] and not (expires and entrance["ca_certificate"]):
@@ -131,8 +125,8 @@ class DeskEntrance:
         return error is None or isinstance(error, str)
 
     @staticmethod
-    def is_ca(certificate: str | None, fingerprint: str | None) -> bool:
-        """One PEM CA certificate and its SHA-256 fingerprint, or neither. Engineers check this fingerprint."""
+    def is_ca(certificate: str | None, fingerprint: str | None, subnet: str) -> bool:
+        """Engineers trust this CA, so it must be limited as the hub makes it."""
         if certificate is None or fingerprint is None:
             return certificate is fingerprint
         if not isinstance(certificate, str) or not isinstance(fingerprint, str) or len(certificate) > 4096:
@@ -145,6 +139,32 @@ class DeskEntrance:
         try:
             ca = x509.load_pem_x509_certificate(certificate.encode())
             constraints = ca.extensions.get_extension_for_class(x509.BasicConstraints).value
+            names = ca.extensions.get_extension_for_class(x509.NameConstraints)
         except (ValueError, x509.ExtensionNotFound):
             return False
-        return constraints.ca and ca.fingerprint(hashes.SHA256()).hex() == fingerprint
+        return (
+            constraints.ca
+            and DeskEntrance.is_limited(names, WireGuard.parse_subnet(subnet))
+            and ca.fingerprint(hashes.SHA256()).hex() == fingerprint
+        )
+
+    @staticmethod
+    def is_limited(names: x509.Extension, subnet: ipaddress.IPv4Network) -> bool:
+        """Without a permitted IP and DNS subtree, a device would trust the CA for every address or name."""
+        permitted = names.value.permitted_subtrees or []
+        addresses = [name.value for name in permitted if isinstance(name, x509.IPAddress)]
+        hosts = [name.value for name in permitted if isinstance(name, x509.DNSName)]
+        try:
+            return (
+                names.critical
+                and names.value.excluded_subtrees is None
+                and len(addresses) + len(hosts) == len(permitted)
+                and bool(addresses and hosts)
+                and all(
+                    isinstance(address, ipaddress.IPv4Network) and address.subnet_of(subnet)
+                    for address in addresses
+                )
+                and all(host == "invalid" or WireGuard.parse_hostname(host) == host for host in hosts)
+            )
+        except ValueError:
+            return False

@@ -241,7 +241,6 @@ class VPNNetwork(Document):
         self.db_set("retired_addresses", frappe.as_json(retired), update_modified=False)
 
     def release_addresses(self, applied: int):
-        """The hub applied revision `applied`: the addresses retired by then are free."""
         retired = self.get_retired_addresses()
         kept = {address: revision for address, revision in retired.items() if revision > applied}
         if kept != retired:
@@ -267,8 +266,7 @@ class VPNNetwork(Document):
 
     @frappe.whitelist(methods=["POST"])
     def invite_engineers(self, emails: str) -> dict:
-        """Frappe checks that the inviter may grant VPN Engineer. Each invited address comes back with the
-        state of its email, which Frappe sends at once."""
+        """Frappe checks that the inviter may grant VPN Engineer."""
         from frappe.core.api.user_invitation import invite_by_email
 
         since = now_datetime()
@@ -319,7 +317,12 @@ class VPNNetwork(Document):
             return
         previous = user.get_doc_before_save()
         previous_roles = {row.role for row in previous.roles} if previous and previous.enabled else set()
-        if self.hub and user.enabled and (roles - previous_roles) & set(MEMBER_ROLES.values()):
+        if (
+            self.hub
+            and self.access_control
+            and user.enabled
+            and (roles - previous_roles) & set(MEMBER_ROLES.values())
+        ):
             Membership.load(self, user=user).validate_access_rules()
 
     @staticmethod
@@ -331,9 +334,6 @@ class VPNNetwork(Document):
 
 
 class VPNMember(Document):
-    """A VPN Server or VPN Device. Its address is reused only after it is deleted and the hub has
-    applied that."""
-
     system_fields = ("address", "last_handshake")
 
     def before_insert(self):
@@ -384,7 +384,6 @@ class VPNMember(Document):
         network.retire_address(self.address)
 
     def load_locked(self) -> VPNNetwork:
-        """Lock the network, then reload this member from the database with a row lock."""
         network = VPNNetwork.load_locked()
         self.flags.for_update = True
         self.reload()
@@ -396,7 +395,6 @@ def has_desk_access() -> bool:
 
 
 def refresh_statuses():
-    """Scheduled, so servers that stop reporting turn Stale."""
     VPNNetwork.load_locked().refresh_statuses()
 
 

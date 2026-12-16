@@ -26,7 +26,10 @@ class Telemetry:
     def get_credential(self) -> tuple[str, str]:
         if self.network.telemetry == "Pilot":
             path = Path(get_bench_path()).parent / "common_config.toml"
-            config = tomllib.loads(path.read_text()).get("telemetry", {}) if path.exists() else {}
+            try:
+                config = tomllib.loads(path.read_text()).get("telemetry", {}) if path.exists() else {}
+            except (OSError, ValueError):
+                frappe.throw(_("Check that {0} is readable and valid TOML").format(path))
             if not config.get("enabled", True):
                 frappe.throw(_("Pilot telemetry is turned off on this server"))
             endpoint, token = config.get("endpoint"), config.get("token")
@@ -34,15 +37,21 @@ class Telemetry:
             endpoint = frappe.conf.get("corridor_datum_endpoint")
             token = frappe.conf.get("corridor_datum_token")
         if not endpoint or not token:
-            frappe.throw(_("No Datum endpoint and token for {0} telemetry").format(_(self.network.telemetry)))
+            frappe.throw(
+                _("Configure the Datum endpoint and token for {0}, or turn off Send Telemetry").format(
+                    _(self.network.telemetry)
+                )
+            )
         return endpoint.rstrip("/"), token
 
     @classmethod
     def send_from_hub(cls):
         network = frappe.get_doc("VPN Network")
-        if not (frappe.conf.get("corridor_interface") and network.hub and network.send_telemetry):
+        if not (network.hub and network.send_telemetry):
             return
         try:
+            if not frappe.conf.get("corridor_interface"):
+                frappe.throw(_("Set corridor_interface to cor0 in the hub's site config"))
             cls(network).send()
         except (frappe.ValidationError, OSError, ValueError):
             # Frappe keeps no log of a failed cron job.
@@ -59,7 +68,6 @@ class Telemetry:
         response.raise_for_status()
 
     def get_samples(self) -> list[dict]:
-        """Counts only: no series per server or device."""
         self.add_peers()
         self.add_traffic(frappe.conf.get("corridor_interface"))
         self.add_statuses()
@@ -71,8 +79,7 @@ class Telemetry:
         self.rows.append({"metric": metric, "value": value, "ts": self.now.isoformat(), "labels": labels})
 
     def add_peers(self):
-        """Enabled members by kind, and those whose latest handshake, as the hub last reported it, is
-        recent. Spokes keep their tunnel alive, so a spoke without a recent handshake is disconnected."""
+        """Spokes keep their tunnel alive, so a spoke without a recent handshake is disconnected."""
         deadline = add_to_date(now_datetime(), minutes=-CONNECTED_MINUTES)
         for doctype, kind in KINDS.items():
             filters = {"enabled": 1, "public_key": ("is", "set"), "name": ("!=", self.network.hub)}
@@ -81,17 +88,20 @@ class Telemetry:
             self.add("corridor_peers_connected", connected, kind=kind)
 
     def add_traffic(self, interface: str):
-        """The machine metric for the tunnel's bytes. The kernel counts them, so no sudo is needed."""
         statistics = Path("/sys/class/net", interface, "statistics")
         for direction, counter in (("receive", "rx_bytes"), ("transmit", "tx_bytes")):
             value = int((statistics / counter).read_text())
             self.add(f"system_network_{direction}_bytes_total", value, interface=interface)
 
     def add_statuses(self):
-        """Servers by status, with zeros, and whether the hub applied the current revision."""
         counts = dict.fromkeys(frappe.get_meta("VPN Server").get_field("status").options.split("\n"), 0)
         server = DocType("VPN Server")
-        query = frappe.qb.from_(server).select(server.status, Count("*")).groupby(server.status)
+        query = (
+            frappe.qb.from_(server)
+            .select(server.status, Count("*"))
+            .where(server.enabled == 1)
+            .groupby(server.status)
+        )
         counts.update({status: count for status, count in query.run() if status in counts})
         for status, count in counts.items():
             self.add("corridor_servers", count, status=frappe.scrub(status))
@@ -107,6 +117,8 @@ class Telemetry:
             frappe.qb.from_(server)
             .select(Sum(server.hub_unreachable), Max(server.hub_rtt_ms))
             .where((server.enabled == 1) & (server.name != self.network.hub))
+            # A server that stopped reporting keeps its last ping. corridor-servers-failing covers it.
+            .where(server.status.notin(["Stale", "Never Reported", "Not Enrolled"]))
             .run()
         )
         self.add("corridor_servers_hub_unreachable", cint(unreachable))
@@ -114,9 +126,8 @@ class Telemetry:
             self.add("corridor_hub_rtt_max_seconds", slowest / 1000)
 
     def add_certificate(self):
-        """Only while the hub serves HTTPS."""
         network = self.network
-        if network.https_entrance and network.desk_https and network.desk_certificate_expires:
+        if network.desk_https and network.desk_certificate_expires:
             expires = datetime.combine(getdate(network.desk_certificate_expires), time.min, UTC)
             self.add("corridor_desk_certificate_expiry_seconds", (expires - self.now).total_seconds())
 

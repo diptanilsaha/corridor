@@ -14,7 +14,6 @@ class Invitations:
 
     @staticmethod
     def get_pending() -> dict:
-        """The latest 50 pending invitations, and how many are pending in all."""
         filters = {"app_name": APP, "status": "Pending"}
         invitations = frappe.get_all(
             "User Invitation",
@@ -39,14 +38,13 @@ class Invitations:
 
     @staticmethod
     def cancel(name: str):
-        """Frappe tells the person by email."""
         invitation = Invitations.get_pending_invitation(name)
         invitation.flags.ignore_permissions = True
         invitation.cancel_invite()
 
     @staticmethod
     def get_pending_invitation(name: str):
-        invitation = frappe.get_doc("User Invitation", name)
+        invitation = frappe.get_doc("User Invitation", name, for_update=True)
         if invitation.app_name != APP or invitation.status != "Pending":
             frappe.throw(_("This is not a pending invitation to the VPN"))
         return invitation
@@ -68,7 +66,7 @@ class Invitations:
             .run(as_dict=True)
         )
         mail = {}
-        for row in rows:  # the latest email wins
+        for row in rows:
             error = (row.error or "").strip().splitlines()
             mail[row.recipient] = {"mail": row.status, "mail_error": error[-1] if error else None}
         return mail

@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import ipaddress
 import tempfile
 import time
 from pathlib import Path
@@ -37,8 +38,12 @@ ROLES = {
 }
 
 
-def make_certificate(is_ca=True):
-    """A self-signed certificate in PEM, with its SHA-256 fingerprint."""
+HUB_CONSTRAINTS = (x509.IPAddress(ipaddress.IPv4Network("100.100.64.0/24")), x509.DNSName("invalid"))
+
+
+def make_certificate(is_ca=True, permitted=HUB_CONSTRAINTS, critical=True):
+    """A self-signed certificate in PEM, with its SHA-256 fingerprint. Name constraints as the hub makes
+    them, unless `permitted` is None."""
     private_key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "Corridor test CA")])
     start = now_datetime()
@@ -51,8 +56,13 @@ def make_certificate(is_ca=True):
         .not_valid_before(start)
         .not_valid_after(add_days(start, 1))
         .add_extension(x509.BasicConstraints(ca=is_ca, path_length=None), critical=True)
-        .sign(private_key, hashes.SHA256())
     )
+    if permitted is not None:
+        certificate = certificate.add_extension(
+            x509.NameConstraints(permitted_subtrees=list(permitted), excluded_subtrees=None),
+            critical=critical,
+        )
+    certificate = certificate.sign(private_key, hashes.SHA256())
     pem = certificate.public_bytes(serialization.Encoding.PEM).decode()
     return pem, certificate.fingerprint(hashes.SHA256()).hex()
 
@@ -62,8 +72,6 @@ def key(byte):
 
 
 class VPNRequests:
-    """Requests as the test users. Each harness defines `act` and `revision`."""
-
     def save_network(self, actor=MANAGER, **values):
         def save():
             network = frappe.get_doc("VPN Network")
@@ -165,6 +173,8 @@ class VPNTestCase(VPNRequests, IntegrationTestCase):
                 "desk_certificate_error": None,
                 "desk_ca_certificate": None,
                 "desk_ca_fingerprint": None,
+                "send_telemetry": 0,
+                "telemetry": "Pilot",
             },
         )
         for email, role in ROLES.items():
@@ -288,12 +298,14 @@ class TestVPNNetwork(VPNTestCase):
             result = self.call(
                 MANAGER, "VPN Network", "VPN Network", "invite_engineers", emails=f"{sent}, {failed}"
             )
-        self.assertEqual(result["mail"], {})  # nothing queued: Frappe's own send is patched out
+        self.assertEqual(result["mail"], {})
         queue(sent, "Sent")
         queue(failed, "Error", "Traceback (most recent call last):\nSMTPAuthenticationError: bad login")
         listed = get_invitations()
         pending = {row["email"]: row for row in listed["invitations"]}
         self.assertEqual(listed["total"], start + 2)
+        self.assertEqual(len(pending), len(listed["invitations"]))
+        self.assertEqual(len(pending), min(50, listed["total"]))
         self.assertEqual(pending[sent]["mail"], "Sent")
         self.assertEqual(
             (pending[failed]["mail"], pending[failed]["mail_error"]),
@@ -312,7 +324,7 @@ class TestVPNNetwork(VPNTestCase):
                 MANAGER, "VPN Network", "VPN Network", "cancel_invitation", invitation=pending[sent]["name"]
             )
         self.assertEqual(frappe.db.get_value("User Invitation", pending[sent]["name"], "status"), "Cancelled")
-        cancelled.assert_called_once()  # Frappe tells the person
+        cancelled.assert_called_once()
         for method in ("resend_invitation", "cancel_invitation"):
             with self.subTest(method=method), self.assertRaises(frappe.ValidationError):
                 self.call(MANAGER, "VPN Network", "VPN Network", method, invitation=pending[sent]["name"])
@@ -341,14 +353,12 @@ class TestVPNNetwork(VPNTestCase):
         self.assertFalse(ready["agent"]["done"] or ready["entrance"]["done"] or ready["guests"]["done"])
         self.assertEqual(ready["entrance"]["url"], f"http://{self.hub.address}")
 
-        # The hub's agent runs once it has reported, also while it applies a change, until a problem.
         frappe.db.set_value("VPN Server", self.hub.name, {"status": "Pending", "reported_at": now_datetime()})
         self.assertTrue(steps()["agent"]["done"])
         for problem in ({"status": "Stale"}, {"status": "Current", "wake_missing": 1}):
             frappe.db.set_value("VPN Server", self.hub.name, problem)
             self.assertFalse(steps()["agent"]["done"], problem)
 
-        # Before a hub is set, the server that enrolled as the hub, with its agent's addresses.
         frappe.db.set_single_value("VPN Network", "hub", None)
         frappe.cache.set_value(HUB_ADDRESSES.format(self.hub.name), ["203.0.113.10", "2001:db8::10"])
         candidate = steps()["hub"]
@@ -370,7 +380,7 @@ class TestVPNNetwork(VPNTestCase):
             served = {"https": https, "name": name, "expires": expires, "error": error}
             self.report_hub(entrance={**served, "ca_certificate": ca, "ca_fingerprint": fingerprint})
 
-        self.assertIsNone(network().desk_certificate_expires)  # saves keep it empty until the hub reports
+        self.assertIsNone(network().desk_certificate_expires)
         with patch.dict(frappe.conf, {"host_name": "https://vpn.example.test"}):
             for name in ("desk", "100.100.0.1", "desk_1.example.test", "vpn.example.test"):
                 with self.subTest(name=name), self.assertRaises(frappe.ValidationError):
@@ -378,7 +388,7 @@ class TestVPNNetwork(VPNTestCase):
         frappe.db.set_value("VPN Server", self.hub.name, "agent_outdated", 1)
         for setting in ({"desk_hostname": "desk.example.test"}, {"https_entrance": 1}):
             with self.subTest(setting=setting), self.assertRaises(frappe.ValidationError):
-                self.save_network(**setting)  # older agents refuse the fields
+                self.save_network(**setting)
         frappe.db.set_value("VPN Server", self.hub.name, "agent_outdated", 0)
 
         # The hub makes its CA before HTTPS is on, so engineers can trust it first.
@@ -396,11 +406,11 @@ class TestVPNNetwork(VPNTestCase):
         self.assertNotIn("desk_hostname", self.hub_configuration())
         atlas = self.server(SPOKE, key(2), label="atlas")
         self.assertNotIn("https_entrance", self.call(SPOKE, "VPN Server", atlas.name, "get_configuration"))
-        self.assertEqual(desk().get_url(), f"http://{self.hub.address}")  # until the hub serves it
+        self.assertEqual(desk().get_url(), f"http://{self.hub.address}")
         entrance()
         self.assertEqual(self.hub_status(), "Current")
         self.assertEqual(desk().get_url(), f"https://{self.hub.address}")
-        self.assertIsNone(desk().certificate_problem)
+        self.assertIsNone(desk().get_certificate_problem())
 
         # A new name waits for the hub to serve it, even while the hub still reports the old entrance.
         self.save_network(desk_hostname="Desk.Example.test.")
@@ -411,18 +421,17 @@ class TestVPNNetwork(VPNTestCase):
         self.assertEqual(desk().get_url(), "https://desk.example.test")
 
         entrance(name="desk.example.test", days=10)
-        self.assertIn("expires", desk().certificate_problem)
+        self.assertIn("expires", desk().get_certificate_problem())
         entrance(https=False, name="desk.example.test", error="req: <b>cannot</b> write")
-        self.assertIn("cannot write", desk().certificate_problem)
+        self.assertIn("cannot write", desk().get_certificate_problem())
         self.assertEqual(desk().get_url(), f"http://{self.hub.address}")
         entrance(name="desk.example.test", days=-1)
         self.assertEqual(desk().get_url(), f"http://{self.hub.address}")
-        self.assertIn("expired", desk().certificate_problem)
+        self.assertIn("expired", desk().get_certificate_problem())
         entrance(name="desk.example.test")
         self.save_network(https_entrance=0)
         self.assertEqual(desk().get_url(), f"http://{self.hub.address}")
 
-        # The form cannot set what the hub reports.
         self.save_network(
             desk_served_name="forged.example.test",
             desk_ca_fingerprint="forged",
@@ -438,6 +447,13 @@ class TestVPNNetwork(VPNTestCase):
         atlas = self.server(SPOKE, key(2), label="atlas")
         ca, fingerprint = make_certificate()
         leaf = make_certificate(is_ca=False)
+        unconstrained = make_certificate(permitted=None)
+        wide = make_certificate(
+            permitted=(x509.IPAddress(ipaddress.IPv4Network("10.0.0.0/8")), HUB_CONSTRAINTS[1])
+        )
+        any_name = make_certificate(permitted=HUB_CONSTRAINTS[:1])
+        everything = make_certificate(permitted=(HUB_CONSTRAINTS[0], x509.DNSName("")))
+        advisory = make_certificate(critical=False)
         # Passes a check of the PEM shape and the fingerprint alone.
         der = b"corridor test ca"
         pem = f"-----BEGIN CERTIFICATE-----\n{base64.b64encode(der).decode()}\n-----END CERTIFICATE-----\n"
@@ -454,7 +470,10 @@ class TestVPNNetwork(VPNTestCase):
             (HUB, self.hub.name, {**valid, "https": 1}),
             (HUB, self.hub.name, {**valid, "ca_fingerprint": "0" * 64}),
             (HUB, self.hub.name, {**valid, "ca_certificate": None}),
-            (HUB, self.hub.name, {**valid, "ca_certificate": leaf[0], "ca_fingerprint": leaf[1]}),
+            *(
+                (HUB, self.hub.name, {**valid, "ca_certificate": pem, "ca_fingerprint": digest})
+                for pem, digest in (leaf, unconstrained, wide, any_name, everything, advisory)
+            ),
             (
                 HUB,
                 self.hub.name,
@@ -503,8 +522,8 @@ class TestVPNNetwork(VPNTestCase):
         self.assertEqual(report(start + 30), first)
         latest = report(start + 120)
         self.assertGreater(latest, first)
-        self.assertEqual(report(start - 240), latest)  # an older report never moves it back
-        self.assertEqual(report(now + 86400), latest)  # nor does a hub clock running ahead
+        self.assertEqual(report(start - 240), latest)
+        self.assertEqual(report(now + 86400), latest)
         self.update("VPN Device", device.name, actor=ENGINEER, label="work laptop")
         self.assertEqual(frappe.db.get_value("VPN Device", device.name, "last_handshake"), latest)
         self.update("VPN Device", device.name, actor=ENGINEER, public_key=key(4))
@@ -547,7 +566,11 @@ class TestVPNNetwork(VPNTestCase):
             network = frappe.get_doc("VPN Network")
             network.telemetry = "Pilot"
             with patch("corridor.corridor.telemetry.get_bench_path", return_value=f"{benches}/hub"):
-                for text in ("", '[telemetry]\nendpoint = "https://d.test"\ntoken = "p"\nenabled = false\n'):
+                for text in (
+                    "",
+                    "[telemetry",
+                    '[telemetry]\nendpoint = "https://d.test"\ntoken = "p"\nenabled = false\n',
+                ):
                     config.write_text(text)
                     with self.subTest(text=text), self.assertRaises(frappe.ValidationError):
                         Telemetry(network).get_credential()
@@ -558,7 +581,6 @@ class TestVPNNetwork(VPNTestCase):
         self.device()
         atlas = self.server(SPOKE, key(2), label="atlas")
         frappe.db.set_value("VPN Server", atlas.name, "hub_rtt_ms", 12.5)
-        # As the hub last reported them: the laptop is connected, atlas is not.
         frappe.db.set_value(
             "VPN Device", {"public_key": key(3)}, "last_handshake", add_to_date(None, seconds=-10)
         )
@@ -578,11 +600,12 @@ class TestVPNNetwork(VPNTestCase):
                 self.act("Administrator", send_telemetry)
             return post
 
-        self.assertFalse(frappe.get_doc("VPN Network").send_telemetry)
+        self.assertEqual(frappe.get_meta("VPN Network").get_field("send_telemetry").default, "0")
         self.assertFalse(send().called)
         with patch.dict(frappe.conf, datum):
             self.save_network(send_telemetry=1, telemetry="Site Config")
         post = send()
+        post.return_value.raise_for_status.assert_called_once()
         self.assertEqual(post.call_args.args, ("https://datum.example.test/v1/ingest",))
         self.assertEqual(post.call_args.kwargs["headers"], {"Authorization": "Bearer t"})
         samples = post.call_args.kwargs["json"]["samples"]
@@ -610,7 +633,7 @@ class TestVPNNetwork(VPNTestCase):
             {name for row in samples for name in row["labels"]} - {"kind", "status", "interface"}
         )
         self.assertNotIn(("corridor_desk_certificate_expiry_seconds", ()), values)
-        values = {"https_entrance": 1, "desk_https": 1, "desk_certificate_expires": add_days(today(), 30)}
+        values = {"desk_https": 1, "desk_certificate_expires": add_days(today(), 30)}
         frappe.db.set_single_value("VPN Network", values)
         (row,) = (
             row
@@ -618,6 +641,17 @@ class TestVPNNetwork(VPNTestCase):
             if row["metric"] == "corridor_desk_certificate_expiry_seconds"
         )
         self.assertAlmostEqual(row["value"] / 86400, 30, delta=1)
+
+        frappe.db.set_value("VPN Server", atlas.name, {"status": "Stale", "hub_unreachable": 1})
+        rows = send().call_args.kwargs["json"]["samples"]
+        values = {(row["metric"], tuple(row["labels"].values())): row["value"] for row in rows}
+        self.assertEqual(values[("corridor_servers", ("stale",))], 1)
+        self.assertEqual(values[("corridor_servers_hub_unreachable", ())], 0)
+        frappe.db.set_value("VPN Server", atlas.name, "enabled", 0)
+        rows = send().call_args.kwargs["json"]["samples"]
+        values = {(row["metric"], tuple(row["labels"].values())): row["value"] for row in rows}
+        self.assertEqual(values[("corridor_servers", ("stale",))], 0)
+
         title = "Corridor telemetry failed"
         logged = frappe.db.count("Error Log", {"method": title})
         with (
@@ -627,7 +661,9 @@ class TestVPNNetwork(VPNTestCase):
             ),
         ):
             self.act("Administrator", send_telemetry)
-        self.assertEqual(frappe.db.count("Error Log", {"method": title}), logged + 1)
+        with patch.dict(frappe.conf, {**datum, "corridor_interface": None}):
+            self.act("Administrator", send_telemetry)
+        self.assertEqual(frappe.db.count("Error Log", {"method": title}), logged + 2)
         self.save_network(send_telemetry=0)
         self.assertFalse(send().called)
 
@@ -803,7 +839,6 @@ class TestVPNNetwork(VPNTestCase):
                     self.assertEqual(apps["corridor"]["route"], "/desk/vpn-device")
 
     def test_only_membership_changes_to_users_lock_the_network(self):
-        """Every User save runs the hook; most must not wait on the network row."""
         with patch.object(VPNNetwork, "load_locked", wraps=VPNNetwork.load_locked) as locked:
             self.act(
                 "Administrator", lambda: frappe.get_doc("User", ENGINEER).update({"bio": "Platform"}).save()
@@ -864,7 +899,6 @@ class TestVPNNetwork(VPNTestCase):
             self.assertEqual(statuses()[self.hub.name], "Pending")
             self.report_hub()
             self.assertEqual(statuses()[self.hub.name], "Current")
-            # Only the new-device notice; no server alert for routine changes.
             self.assertEqual(
                 [call.args[1]["document_type"] for call in alerts.call_args_list], ["VPN Device"]
             )

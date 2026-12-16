@@ -175,13 +175,24 @@ class MembershipTests(VPNRequests, unittest.TestCase):
         self.assertEqual(status(manager), 403)
         frappe.cache.delete_value(ENTRANCE_SEEN)
         self.assertEqual(status(manager, **vpn), 200)
-        self.assertTrue(frappe.cache.get_value(ENTRANCE_SEEN))  # the setup checklist's entrance step
+        self.assertTrue(frappe.cache.get_value(ENTRANCE_SEEN))
+        from frappe.realtime import get_socketio_secret
+
         realtime = "/api/method/frappe.realtime.get_user_info"
+        socket = {"X-Frappe-Socket-Secret": get_socketio_secret()}
+        sid = self.visit(
+            None, "/api/method/frappe.www.login.login_via_key", vpn, key=self.login_key(MANAGER)
+        )[3]
+        self.assertEqual(self.visit(sid, realtime, socket)[0], 200)
+        self.assertEqual(self.visit(sid, realtime, {})[0], 403)
         with self.http(use_cookies=False) as client:
-            with client.get(realtime, headers={**manager, **public}) as response:
-                self.assertEqual(response.status_code, 200)
+            for headers in ({**manager, **public}, {**manager, **socket}):
+                with client.get(realtime, headers=headers) as response:
+                    self.assertEqual(response.status_code, 403)
+        with self.http() as client:
+            client.set_cookie("sid", sid)
             smuggled = {"cmd": "frappe.auth.get_logged_user"}
-            with client.post(realtime, headers={**manager, **public}, data=smuggled) as response:
+            with client.post(realtime, headers=socket, data=smuggled) as response:
                 self.assertEqual(response.status_code, 403)
         self.assertEqual(status(host, **public), 200)
         self.assertEqual(status(engineer, **public), 200)
@@ -212,17 +223,17 @@ class MembershipTests(VPNRequests, unittest.TestCase):
         device = self.device()
         page = "/desk/vpn-device?view=1"
         status, _, body, _ = self.visit(sid, "/use-vpn", public, **{"redirect-to": page})
-        self.assertEqual(status, 200)  # no device is connected yet
+        self.assertEqual(status, 200)
         connected = "/use-vpn?" + urlencode({"redirect-to": page, "connected": 1})
         self.assertIn(f'href="{connected.replace("&", "&amp;")}"', body)
-        refused = "Use the VPN to reach this site"  # what a signed-in user gets here, unlike a guest
-        self.assertIn(refused, self.visit(sid, signed_in, public)[2])  # the page keeps the session
+        refused = "Use the VPN to reach this site"
+        self.assertIn(refused, self.visit(sid, signed_in, public)[2])
         self.assertIn('href="/logout"', body)
         body = self.visit(sid, "/use-vpn", public, **{"redirect-to": "other.example"})[2]
         relative = "/use-vpn?" + urlencode({"redirect-to": "/desk", "connected": 1})
-        self.assertIn(f'href="{relative.replace("&", "&amp;")}"', body)  # not a path here: Desk instead
+        self.assertIn(f'href="{relative.replace("&", "&amp;")}"', body)
 
-        for minutes in (-10, -1):  # a connected device handshakes about every 2 minutes
+        for minutes in (-10, -1):
             frappe.db.set_value(
                 "VPN Device", device.name, "last_handshake", add_to_date(now_datetime(), minutes=minutes)
             )
@@ -230,21 +241,20 @@ class MembershipTests(VPNRequests, unittest.TestCase):
             status, location, _, _ = self.visit(sid, "/use-vpn", public, **{"redirect-to": page})
             self.assertEqual(status, 200 if minutes == -10 else 302)
         self.assertTrue(location.startswith(f"http://{self.hub.address}{key_path}?"), location)
-        self.assertNotIn(refused, self.visit(sid, signed_in, public)[2])  # the public session ended
+        self.assertNotIn(refused, self.visit(sid, signed_in, public)[2])
         _, location, _, sid = self.visit(None, location, vpn)
         self.assertEqual(location, page)
         self.assertEqual(self.visit(sid, signed_in, vpn)[2], f'{{"message":"{ENGINEER}"}}')
 
-        # "I Am Connected" moves without a recent handshake, and a path to another host stays here.
         frappe.db.set_value("VPN Device", device.name, "last_handshake", None)
         frappe.db.commit()  # HTTP requests use other connections  # nosemgrep
-        sid = self.visit(None, key_path, vpn, key=self.login_key(ENGINEER))[3]
-        query = {"redirect-to": "//evil.example", "connected": 1}
-        status, location, _, _ = self.visit(sid, "/use-vpn", public, **query)
-        self.assertEqual(status, 302)
-        self.assertIn("redirect-to=%2Fdesk", location)
+        for path in ("//evil.example", "/\t/evil.example"):  # browsers drop the tab
+            sid = self.visit(None, key_path, vpn, key=self.login_key(ENGINEER))[3]
+            query = {"redirect-to": path, "connected": 1}
+            status, location, _, _ = self.visit(sid, "/use-vpn", public, **query)
+            self.assertEqual(status, 302)
+            self.assertIn("redirect-to=%2Fdesk&", location + "&")
 
-        # Limited staff can always sign out off the VPN: the page posts to logout.
         sid = self.visit(None, key_path, vpn, key=self.login_key(MANAGER))[3]
         self.assertEqual(self.visit(sid, "/logout", public)[0], 200)
         with self.http() as client:
@@ -254,7 +264,6 @@ class MembershipTests(VPNRequests, unittest.TestCase):
         self.assertNotIn(sid, self.session_ids(MANAGER))
 
     def test_vpn_only_desk_signs_staff_out_once_its_save_commits(self):
-        """Their sessions may belong to the public domain, where realtime still accepts them."""
         for user in (MANAGER, ENGINEER, HUB):
             self.add_session(user)
         frappe.db.commit()  # HTTP requests use other connections  # nosemgrep
@@ -270,11 +279,9 @@ class MembershipTests(VPNRequests, unittest.TestCase):
         self.assertEqual(self.session_users(), {MANAGER, ENGINEER, HUB})
 
         self.save_network(actor="Administrator", vpn_only_desk=1)
-        # The engineer is not limited until the onboarding window ends, and host users never are.
         self.assertEqual(self.session_users(), {ENGINEER, HUB})
 
     def test_sessions_from_the_onboarding_window_end_with_it(self):
-        """Realtime accepts any session, so one from the public domain must not outlive the window."""
         self.save_network(actor="Administrator", vpn_only_desk=1, onboarding_minutes=30)
         device = self.device()
         during, after = self.add_session(ENGINEER, minutes_ago=35), self.add_session(ENGINEER, minutes_ago=5)
@@ -284,7 +291,7 @@ class MembershipTests(VPNRequests, unittest.TestCase):
             RequestCheck(frappe.get_doc("VPN Network")).end_onboarding_sessions()
 
         self.act("Administrator", end_sessions)
-        self.assertEqual(self.session_ids(ENGINEER), {during, after})  # the window has not ended yet
+        self.assertEqual(self.session_ids(ENGINEER), {during, after})
         frappe.db.set_value("VPN Device", device.name, "creation", add_to_date(now_datetime(), minutes=-40))
         frappe.db.commit()  # nosemgrep
         self.act("Administrator", end_sessions)
@@ -332,13 +339,11 @@ class MembershipTests(VPNRequests, unittest.TestCase):
 
         with ThreadPoolExecutor(max_workers=1) as pool:
             pool.submit(revoke).result(timeout=30)
-        self.assertTrue(frappe.db.get_value("Has Role", roles))  # still the old snapshot
+        self.assertTrue(frappe.db.get_value("Has Role", roles))
         members = Membership.load(VPNNetwork.load_locked()).members
         self.assertNotIn(device.name, members)
 
     def test_a_refused_role_change_saves_nothing(self):
-        """Frappe commits a User save that changes the user type when it signs the user out, so the rule
-        limit refuses the change before Frappe writes it."""
         atlas = self.server(SPOKE, key(2), label="atlas")
         self.device()
         self.grant(atlas.name)
@@ -366,7 +371,6 @@ class MembershipTests(VPNRequests, unittest.TestCase):
         return key
 
     def visit(self, sid, path, headers, **query):
-        """One GET with session `sid`: its status, Location, body and the session it leaves."""
         with self.http() as client:
             if sid:
                 client.set_cookie("sid", sid)
@@ -423,7 +427,6 @@ class MembershipTests(VPNRequests, unittest.TestCase):
                 self.assertEqual(response.status_code, 403)
 
     def guest(self, method, path, cookies=None, **options):
-        """One request as a guest: its status, Location, and whether the guest log got it."""
         records = []
         handler = logging.Handler()
         handler.emit = records.append
@@ -510,7 +513,6 @@ class MembershipTests(VPNRequests, unittest.TestCase):
             frappe.connect()
             try:
                 while not stop.is_set():
-                    # A conflicting change makes a poll fail; the host retries on its next run.
                     try:
                         polls[actor].append(self.call(actor, "VPN Server", name, "get_configuration"))
                     except frappe.QueryDeadlockError:

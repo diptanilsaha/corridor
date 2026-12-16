@@ -20,8 +20,6 @@ HUB_REPORTED = "corridor_hub_reported"
 
 
 class VPNServer(VPNMember):
-    """A hub or service host. Its host user acts for it through the `agent` permission."""
-
     # begin: auto-generated types
     # This code is auto-generated. Do not modify anything in this block.
 
@@ -115,7 +113,7 @@ class VPNServer(VPNMember):
         hub = not network_hub
         enrollment = {"expired": False, "expires": self.enroll_before, "hub": hub}
         # Not the request's host: managers may work at the hub's VPN address, which a new host cannot reach.
-        url = self.get_hub_url() if hub else get_url(allow_header_override=False).rstrip("/")
+        url = self.hub_url if hub else get_url(allow_header_override=False).rstrip("/")
         if not hub and urlsplit(url).scheme != "https":
             enrollment["error"] = _(
                 "The enrollment command needs this site's HTTPS address, but it is {0}. "
@@ -125,8 +123,8 @@ class VPNServer(VPNMember):
             enrollment["command"] = self.get_enrollment_command(url, hub)
         self.set_onload("enrollment", enrollment)
 
-    @staticmethod
-    def get_hub_url() -> str:
+    @property
+    def hub_url(self) -> str:
         """The hub's agent calls this bench on its own machine, with no DNS, proxy or certificate in the
         way. Pilot writes the bench's port as webserver_port."""
         return f"http://127.0.0.1:{cint(frappe.conf.get('webserver_port')) or 8000}"
@@ -151,7 +149,6 @@ class VPNServer(VPNMember):
         return command
 
     def create_host_user(self) -> str:
-        """A dedicated user with only the VPN Host role, which has no Desk access."""
         email = f"{frappe.scrub(self.label)}-{frappe.generate_hash(length=6)}@vpn-host.test"
         user = frappe.get_doc(
             {
@@ -177,7 +174,6 @@ class VPNServer(VPNMember):
         return set(roles) <= {"VPN Host"}
 
     def issue_token(self) -> str:
-        """A new API secret for the host user. The previous one stops working."""
         if not self.has_dedicated_user():
             frappe.throw(_("The host user must have only the VPN Host role"))
         user = frappe.get_doc("User", self.user, for_update=True)
@@ -214,7 +210,6 @@ class VPNServer(VPNMember):
         return result
 
     def keep_hub_addresses(self, addresses: list[str]):
-        """The public addresses the hub's agent found, for the setup checklist to offer as its endpoint."""
         try:
             addresses = [str(ipaddress.ip_address(address)) for address in addresses[:4]]
         except (TypeError, ValueError):
@@ -223,7 +218,6 @@ class VPNServer(VPNMember):
 
     @frappe.whitelist(methods=["GET"])
     def agent(self):
-        """This app's host.py, for its own host to enroll or upgrade."""
         self.check_permission("agent")
         frappe.local.response.update(
             {
@@ -236,7 +230,6 @@ class VPNServer(VPNMember):
 
     @frappe.whitelist(methods=["POST"])
     def new_enrollment(self):
-        """For a rebuilt host: drop its key and token, and open a new window."""
         self.check_permission("write")
         if self.name == self.load_locked().hub:
             frappe.throw(_("The hub cannot enroll again: every spoke pins its key"))
@@ -264,8 +257,6 @@ class VPNServer(VPNMember):
         wake: bool | None = None,
         entrance: dict | None = None,
     ) -> dict:
-        """Record applied state. Status compares its digest with current membership. The hub also sends
-        its peers' latest handshakes and what its Desk entrance serves."""
         self.check_permission("agent")
         if revision < 1:
             frappe.throw(_("Expected a positive integer revision"))
@@ -278,7 +269,7 @@ class VPNServer(VPNMember):
             frappe.throw(_("Only the hub reports handshakes, its wake file and its Desk entrance"))
         if handshakes is not None and not self.is_handshakes(handshakes):
             frappe.throw(_("Expected the hub's latest handshake per peer key, in Unix seconds"))
-        if entrance is not None and not DeskEntrance.is_report(entrance):
+        if entrance is not None and not DeskEntrance.is_report(entrance, network.subnet):
             frappe.throw(
                 _("Expected the Desk entrance: HTTPS, name, expiry date, CA certificate and last error")
             )
@@ -314,8 +305,6 @@ class VPNServer(VPNMember):
         hub_ping: dict | None,
         wake: bool | None,
     ):
-        """Record what the host applied; None means applying failed. Every host sends the digest of its
-        agent."""
         if not (self.reported_revision or 0) <= revision <= network.revision:
             frappe.throw(_("Report revision is out of order"))
         values = {

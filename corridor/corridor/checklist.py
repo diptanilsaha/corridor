@@ -8,16 +8,12 @@ from corridor.corridor.desk_entrance import DeskEntrance
 if TYPE_CHECKING:
     from corridor.corridor.doctype.vpn_network.vpn_network import VPNNetwork
 
-# Set by RequestCheck when a signed-in request arrives through the VPN Desk entrance.
 ENTRANCE_SEEN = "corridor:entrance_seen"
 HUB_ADDRESSES = "corridor:hub_addresses:{}"
 PROBLEMS = ("Failed", "Stale", "Never Reported")
 
 
 class SetupChecklist:
-    """The one-time setup steps, in order, read from the network's own state. VPN Network shows it.
-    Health after setup belongs to each VPN Server's status."""
-
     def __init__(self, network: "VPNNetwork"):
         self.network = network
         hub = network.hub and frappe.db.get_value(
@@ -43,7 +39,7 @@ class SetupChecklist:
                 _("Sign in over the VPN"),
                 bool(frappe.cache.get_value(ENTRANCE_SEEN)),
                 url=entrance.get_url(),
-                certificate_problem=entrance.certificate_problem,
+                certificate_problem=entrance.get_certificate_problem(),
             ),
             self.get_step("vpn_only", _("Turn on VPN-Only Desk"), bool(network.vpn_only_desk)),
             self.get_step("guests", _("Deny guest requests"), network.guest_requests == "Deny"),
@@ -60,7 +56,6 @@ class SetupChecklist:
         return {"key": key, "label": label, "done": done, **data}
 
     def get_hub_candidate(self) -> dict:
-        """Before a hub is set, the server that enrolled as the hub and the endpoints its agent suggested."""
         if self.network.hub:
             return {}
         server = frappe.get_all(

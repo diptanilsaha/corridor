@@ -6,7 +6,6 @@
 -- interval: 900
 -- pending_for: 900
 -- resolve_after: 1800
--- The hub renews from 30 days before expiry, so under 21 days means renewal is failing.
 SELECT resource_id, '' AS alert_key, days AS value,
        concat('the Desk certificate expires in ', toString(round(days, 1)), ' days (limit 21 days)') AS detail,
        if(days < 3, 'High', 'Medium') AS severity

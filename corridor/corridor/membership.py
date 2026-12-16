@@ -69,7 +69,6 @@ class Membership:
         return query.run(as_dict=True)
 
     def is_current(self, member) -> bool:
-        """Match the applied state, not tunnel health."""
         desired = WireGuard.get_digest(self.get_configuration(member))
         return bool(
             member.apply_success
@@ -78,7 +77,6 @@ class Membership:
         )
 
     def get_configuration(self, member) -> dict:
-        """The hub lists every member as a /32, plus the servers for its rules; a spoke lists only the hub."""
         network, hub = self.network, self.hub
 
         def entry(peer, endpoint, allowed_ips):
@@ -137,8 +135,6 @@ class Membership:
             )
 
     def get_access(self) -> dict:
-        """Hub rules: servers reach each other, devices reach servers, and nothing opens a device.
-        With access control on, a device reaches only the servers its owner is granted in VPN Access."""
         services = [
             peer
             for name, peer in self.members.items()
@@ -164,7 +160,6 @@ class Membership:
 
     @cached_property
     def grants(self) -> dict[str, list[dict]]:
-        """Each engineer's grants to active services, by server name."""
         grants = defaultdict(list)
         query = frappe.qb.get_query(
             "VPN Access", fields=["server", "user", "ports"], order_by="server asc", for_update=True

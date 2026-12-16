@@ -28,13 +28,11 @@ SNAPSHOT_FIELDS = {
     "peers",
     "access",
 }
-# The hub's snapshot also has `desk_hostname` and `https_entrance` once a manager sets them.
 HUB_FIELDS = {"desk_hostname", "https_entrance"}
 PEER_FIELDS = {"public_key", "address", "endpoint", "allowed_ips"}
 ACCESS_FIELDS = {"restricted", "services", "rules"}
 RULE_FIELDS = {"source", "destination", "ports"}
 ACCESS_TABLE = "inet corridor_access"
-# Absolute paths, so the agent never depends on PATH.
 WG, NFT, SYSTEMCTL, PYTHON = "/usr/bin/wg", "/usr/sbin/nft", "/usr/bin/systemctl", "/usr/bin/python3"
 IP, SYSCTL, NGINX, APT_GET = "/usr/sbin/ip", "/usr/sbin/sysctl", "/usr/sbin/nginx", "/usr/bin/apt-get"
 OPENSSL, PING = "/usr/bin/openssl", "/usr/bin/ping"
@@ -102,7 +100,6 @@ Unit=corridor-update.service
 [Install]
 WantedBy=timers.target
 """
-# The hub's agent also runs as soon as the app writes this file after a change.
 WAKE_PATH = """[Unit]
 Description=Apply Corridor membership as soon as it changes
 
@@ -113,9 +110,7 @@ Unit=corridor-update.service
 [Install]
 WantedBy=paths.target
 """
-# The update unit cannot write /etc or reload nginx, so it records the wanted entrance in desk.json, and this
-# unit keeps the hub's CA and certificate and writes the entrance. It runs when desk.json changes, and hourly
-# to renew the certificate. Then the update agent reports the result.
+# The update unit cannot write /etc or reload nginx, so it records the wanted entrance in desk.json for this one.
 ENTRANCE_SERVICE = """[Unit]
 Description=Serve the Corridor VPN Desk entrance
 StartLimitIntervalSec=0
@@ -161,12 +156,10 @@ HUB_SYSCTL = (
     "net.ipv4.ip_forward=1\nnet.ipv4.conf.all.send_redirects=0\nnet.ipv4.conf.default.send_redirects=0\n"
     "net.ipv4.ip_nonlocal_bind=1\n"
 )
-# Members may ping the hub and reach Desk on ports 80 and 443, but no other hub service. Loading it again resets
-# both tables; the access table stays closed until the agent's first run.
+# Loading it again resets both tables; the access table stays closed until the agent's first run.
 HUB_FIREWALL = Template("""table inet corridor
 delete table inet corridor
 table inet corridor {
-    # The hub routes. VPN members may ping it and reach Desk on ports 80 and 443, but no other hub service.
     chain input {
         type filter hook input priority 0; policy accept;
         iifname "$interface" ct state established,related accept
@@ -183,7 +176,6 @@ table inet corridor {
     }
 }
 
-# Closed until the agent's first run replaces it with current rules.
 table inet corridor_access
 delete table inet corridor_access
 table inet corridor_access {
@@ -206,10 +198,8 @@ ExecStart=/usr/sbin/nft -f /etc/corridor/hub.nft
 
 [Install]
 WantedBy=multi-user.target
-# The tunnel does not start without the firewall.
 RequiredBy=wg-quick@$interface.service
 """)
-# The VPN Desk entrance: staff reach this site at the hub's VPN address. Pilot leaves this file alone.
 # Pilot's realtime server listens on the bench's socket, or on its port; Pilot's own upstream lists both.
 HUB_ENTRANCE = Template("""upstream corridor-realtime {
     server unix:$bench/config/socketio.sock max_fails=0;
@@ -270,7 +260,7 @@ HTTP_FRONT = Template("""    listen $address:80;
 # Ubuntu 24.04's nginx 1.24 takes http2 only on the listen line.
 HTTPS_FRONT = Template("""    listen $address:80;
     server_name _;
-    return 301 https://$host$$request_uri;
+    return 302 https://$host$$request_uri;
 }
 
 server {
@@ -287,8 +277,6 @@ class MissingRequirement(ValueError):
 
 
 class WireGuard:
-    """The static parsers are shared with the VPN DocTypes."""
-
     def __init__(self, interface: str):
         if not isinstance(interface, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,15}", interface):
             raise ValueError("Invalid local interface")
@@ -312,7 +300,6 @@ class WireGuard:
         return self.execute(WG, "show", self.interface, field).stdout.strip()
 
     def get_peers(self) -> dict[str, tuple[str, str | None, str]]:
-        """Live allowed IPs, endpoint and keepalive per peer."""
         fields = [
             dict(line.split("\t", 1) for line in self.show(field).splitlines())
             for field in ("allowed-ips", "endpoints", "persistent-keepalive")
@@ -323,7 +310,6 @@ class WireGuard:
         }
 
     def get_handshakes(self) -> dict[str, int]:
-        """Unix time of each peer's latest handshake; 0 when there has been none."""
         return {
             key: int(seconds)
             for key, seconds in (line.split("\t", 1) for line in self.show("latest-handshakes").splitlines())
@@ -478,8 +464,6 @@ class ControlPlane:
         wake: bool | None = None,
         entrance: dict | None = None,
     ):
-        """Report the applied digest, or None when applying failed. A spoke adds its ping to the hub;
-        the hub its peers' latest handshakes, whether it sees the app's wake file, and its entrance."""
         args = {"revision": revision, "success": digest is not None, "digest": digest, "hub_ping": hub_ping}
         if handshakes is not None:
             args["handshakes"] = handshakes
@@ -496,7 +480,6 @@ class ControlPlane:
         return self._call("enroll", args)
 
     def fetch_agent(self) -> bytes:
-        """This app's host.py, refused unless it is Python."""
         query = urlencode({"dt": "VPN Server", "dn": self.name, "method": "agent"})
         request = Request(f"{self.url}?{query}", headers=self.headers)
         with self.opener.open(request, timeout=15) as response:
@@ -557,9 +540,8 @@ class Host:
 
     @staticmethod
     def request_entrance(path: Path, name: str | None, https: bool):
-        """Ask corridor-entrance.service, through its path unit, to serve Desk with these settings."""
         text = json.dumps({"name": name, "https": https}) + "\n"
-        if not path.exists() or path.read_text() != text:
+        if not path.exists() or path.read_bytes() != text.encode():
             Installer.write(path, text, 0o600)
 
     def get_wake_time_nanoseconds(self) -> int | None:
@@ -621,7 +603,6 @@ class Host:
             return {"revision": snapshot["revision"], "applied": True}
 
     def validate(self, snapshot: dict):
-        """Reject the whole snapshot before any peer changes."""
         if not SNAPSHOT_FIELDS <= set(snapshot) <= SNAPSHOT_FIELDS | HUB_FIELDS:
             raise ValueError("Unexpected configuration fields")
         if type(snapshot["version"]) is not int or snapshot["version"] != 3:
@@ -643,8 +624,6 @@ class Host:
         self.validate_access(snapshot)
 
     def validate_peers(self, snapshot: dict):
-        """Unique keys and addresses in the subnet. The hub routes each peer's address, a spoke only the
-        pinned hub, which routes the subnet."""
         peers = snapshot["peers"]
         if not isinstance(peers, list) or len(peers) > MAX_PEERS:
             raise ValueError("Invalid peer list")
@@ -669,7 +648,6 @@ class Host:
                 WireGuard.parse_endpoint(peer["endpoint"])
 
     def validate_access(self, snapshot: dict):
-        """The hub always gets rules and spokes none; every address and port list must be well formed."""
         access = snapshot["access"]
         if snapshot["topology"] == "spoke":
             if access is not None:
@@ -723,7 +701,6 @@ class Host:
                 os.unlink(temporary)
 
     def apply(self, snapshot: dict):
-        """Remove unwanted peers first, then set changed ones. The private key is never touched."""
         if self.wireguard.show("public-key") != self.public_key:
             raise ValueError("Interface public key does not match host identity")
         live = self.wireguard.get_peers()
@@ -806,8 +783,6 @@ class Host:
 
 
 class Installer:
-    """Enrollment and upgrade of a host. Keys are made on the host; only the public key is sent."""
-
     def __init__(self, interface: str = "cor0"):
         self.wireguard = WireGuard(interface)
         self.stage = "preflight"
@@ -879,13 +854,12 @@ class Installer:
         return {"name": name, "address": str(address), "enrolled": True}
 
     def install_tools(self, hub: bool):
-        """Install missing WireGuard and nftables with apt. nginx comes with the hub's bench."""
         self.stage = "tools"
         if hub and not Path(NGINX).exists():
             raise MissingRequirement(
                 "The hub serves the VPN Desk entrance with nginx; run this on the bench's machine"
             )
-        packages = {WG: "wireguard-tools", **({NFT: "nftables"} if hub else {})}
+        packages = {WG: "wireguard-tools", **({NFT: "nftables"} if hub else {PING: "iputils-ping"})}
         missing = [package for tool, package in packages.items() if not Path(tool).exists()]
         if not missing:
             return
@@ -939,17 +913,21 @@ class Installer:
         )
         previous = ENTRANCE.read_text() if ENTRANCE.exists() else None
         self.write(ENTRANCE, text, 0o644)
-        test = self.wireguard.execute(NGINX, "-t", check=False, timeout=30)
-        if test.returncode:
+        try:
+            test = self.wireguard.execute(NGINX, "-t", check=False, timeout=30)
+            if test.returncode:
+                lines = [line for line in (test.stderr or "").splitlines() if "[emerg]" in line]
+                raise ValueError(
+                    f"nginx rejected the VPN Desk entrance: {lines[-1] if lines else 'see nginx -t'}"
+                )
+            self.wireguard.execute(SYSTEMCTL, "reload", "nginx", timeout=60)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            # nginx still serves the previous file, so the next reload must not pick up this one.
             if previous is None:
                 ENTRANCE.unlink()
             else:
                 self.write(ENTRANCE, previous, 0o644)
-            lines = [line for line in (test.stderr or "").splitlines() if "[emerg]" in line]
-            raise ValueError(
-                f"nginx rejected the VPN Desk entrance: {lines[-1] if lines else 'see nginx -t'}"
-            )
-        self.wireguard.execute(SYSTEMCTL, "reload", "nginx", timeout=60)
+            raise
 
     def get_public_addresses(self) -> list[str]:
         """The public source addresses of this host's default routes, offered as the hub endpoint.
@@ -1013,7 +991,6 @@ class Installer:
 
     @staticmethod
     def get_bench(wake: Path, site) -> Path:
-        """The app writes the hub's wake file at <bench>/sites/<site>/corridor/wake."""
         if not (isinstance(site, str) and re.fullmatch(SITE_NAME, site)) or len(wake.parents) < 5:
             raise ValueError("Invalid site")
         bench = wake.parents[3]
@@ -1045,11 +1022,6 @@ class Installer:
 
 
 class Entrance:
-    """The hub's Desk entrance, run by corridor-entrance.service as root. The hub keeps its own CA, made
-    once, and an entrance certificate it renews. It serves HTTPS when the network turns it on, else HTTP at
-    the hub's VPN address. The update agent records the wanted settings in desk.json, and reports
-    entrance.json, which this writes."""
-
     def __init__(self, config: dict, state: Path):
         self.config, self.state = config, state
         self.certificates = state / "ca"
@@ -1073,10 +1045,11 @@ class Entrance:
                 self.stage = "certificate"
                 served.update(self.keep_certificates(name, recorded))
             except (OSError, subprocess.SubprocessError) as failed:
-                served["error"] = f"Could not make the hub's certificate: {self.describe(failed)}"
-                if previous and previous["https"]:  # its current pair still serves
-                    self.record_error(previous, served["error"])
+                error = f"Could not make the hub's certificate: {self.describe(failed)}"
+                if previous and previous["https"] and wanted["https"]:  # its current pair still serves
+                    self.record_error(previous, error)
                     raise
+                served.update({**(previous or {}), "https": False, "name": name, "error": error})
             https = wanted["https"] and served["expires"] is not None
             try:
                 self.stage = "entrance"
@@ -1098,8 +1071,9 @@ class Entrance:
         has_ca = any((self.certificates / file).exists() for file in ("ca.json", "ca.crt", "ca.key"))
         desk = self.state / "desk.json"
         try:
-            # Before the update agent first writes it, a new hub serves HTTP at its VPN address.
-            wanted = self.read(desk) or (None if has_ca else {"name": None, "https": False})
+            wanted = self.read(desk)
+            if wanted is None and not has_ca:  # before the update agent first writes it
+                wanted = {"name": None, "https": False}
             if not (wanted and set(wanted) == {"name", "https"} and type(wanted["https"]) is bool):
                 raise ValueError("Unexpected settings")
             self.validate_name(wanted["name"])
@@ -1119,7 +1093,13 @@ class Entrance:
                 ):
                     raise ValueError("Incomplete CA")
                 self.validate_name(recorded["name"])
-        except ValueError as damaged:
+                ca, key = str(self.certificates / "ca.crt"), str(self.certificates / "ca.key")
+                if (
+                    self.openssl("x509", "-in", ca, "-noout", "-pubkey").stdout
+                    != self.openssl("pkey", "-in", key, "-pubout").stdout
+                ):
+                    raise ValueError("The CA key does not match its certificate")
+        except (OSError, ValueError, subprocess.SubprocessError) as damaged:
             raise MissingRequirement(
                 f"{record} is damaged, or the CA beside it is incomplete. Restore {self.certificates} from a backup. "
                 "To start over with a new CA instead, remove that folder: every device must then trust the new CA."
@@ -1132,29 +1112,29 @@ class Entrance:
             raise ValueError("Invalid Desk Hostname")
 
     def record_error(self, served: dict | None, error: str):
-        """Report what the entrance still serves, with the error, so Desk shows it."""
         served = served or {**dict.fromkeys(ENTRANCE_FIELDS), "https": False}
         Installer.write(self.state / "entrance.json", json.dumps({**served, "error": error}) + "\n", 0o600)
 
     def keep_certificates(self, name: str | None, recorded: dict | None) -> dict:
-        """Make the CA once per Desk Hostname, since its name constraint names it, and the entrance
-        certificate when it is missing, older than the CA or near its end."""
+        """Make the CA once per Desk Hostname, since its name constraint names it."""
         self.certificates.mkdir(mode=0o700, exist_ok=True)
         ca, certificate = self.certificates / "ca.crt", self.certificates / "desk.crt"
         config = self.certificates / "openssl.cnf"
         config.write_text(OPENSSL_CONFIG)
-        if recorded != {"name": name} or not ca.exists():
-            certificate.unlink(missing_ok=True)
+        changed = recorded != {"name": name} or not ca.exists()
+        if changed:
             self.make_ca(config, name)
-            Installer.write(self.certificates / "ca.json", json.dumps({"name": name}) + "\n", 0o600)
         renew = str(RENEW_DAYS * 86400)
         if (
-            not certificate.exists()
+            changed
+            or not certificate.exists()
             or self.openssl(
                 "x509", "-noout", "-checkend", renew, "-in", str(certificate), check=False
             ).returncode
         ):
             self.make_certificate(config, name)
+        if changed:
+            Installer.write(self.certificates / "ca.json", json.dumps({"name": name}) + "\n", 0o600)
         expires = self.openssl("x509", "-noout", "-enddate", "-in", str(certificate)).stdout
         end = datetime.strptime(expires.split("=", 1)[1].strip(), "%b %d %H:%M:%S %Y %Z")
         pem = ca.read_text()
@@ -1243,7 +1223,9 @@ class Entrance:
             record = Entrance.read(state / "entrance.json")
         except ValueError:
             return None
-        return {field: record.get(field) for field in ENTRANCE_FIELDS} if record else None
+        if not record or set(record) != set(ENTRANCE_FIELDS) or type(record["https"]) is not bool:
+            return None
+        return record
 
     @staticmethod
     def read(path: Path) -> dict | None:
