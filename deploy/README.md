@@ -85,7 +85,7 @@ Visitors who are not signed in always reach Frappe's sign-in, invitations, `/api
 
 ## Telemetry
 
-With **Datum Telemetry** set and `corridor_interface` set to `cor0` in the site config, the hub sends counts to Datum every 5 minutes. **Pilot** uses Pilot's credential from `common_config.toml`. **Site Config** uses `corridor_datum_endpoint` and `corridor_datum_token`, which expire after 7 days.
+Telemetry is off by default. With **Send Telemetry** on and `corridor_interface` set to `cor0` in the site config, the hub sends counts to Datum every 5 minutes. **Datum Credential** picks the token. **Pilot** uses the server's own credential from `common_config.toml`: Central issues it to Pilot for this server, and Pilot renews it. **Site Config** uses `corridor_datum_endpoint` and `corridor_datum_token`, which expire after 7 days.
 
 | Metric | Meaning |
 | --- | --- |
@@ -93,13 +93,22 @@ With **Datum Telemetry** set and `corridor_interface` set to `cor0` in the site 
 | `corridor_servers{status}` | Servers by status |
 | `corridor_hub_revision_lag`, `corridor_hub_apply_success` | Revisions the hub has not applied, and whether its last apply succeeded |
 | `corridor_servers_hub_unreachable`, `corridor_hub_rtt_max_seconds` | Spokes that cannot ping the hub, and the slowest ping |
+| `corridor_desk_certificate_expiry_seconds` | Time left on the Desk certificate, while the hub serves HTTPS |
 | `system_network_receive_bytes_total`, `system_network_transmit_bytes_total` | Bytes through `cor0` |
 
-For alerts, add the region's ClickHouse to Insights with Datum's `insights` user, make one query per alert, and send it to a Raven webhook every 5 minutes. For example:
+A failed send is an Error Log titled "Corridor telemetry failed".
 
-```sql
-SELECT resource_id, value FROM datum.latest_value(metric = 'corridor_hub_apply_success', window = 900) WHERE value = 0
-```
+Beacon raises the alerts. The rules, charts and runbooks are in [`beacon/`](../beacon). To turn them on, add this repository as a Definition Source in Beacon Settings with the folder `beacon`, then select **Sync Definitions**. Beacon keeps only rows from resources in its registry, so the hub must send with Pilot's credential, as the Atlas virtual machine it runs on.
+
+| Rule | Fires when | Severity |
+| --- | --- | --- |
+| `corridor-silent` | The hub sent no metrics for 15 minutes while Pilot still sends | High |
+| `corridor-hub-not-applying` | The hub's last apply failed, or it is behind for 15 minutes | High |
+| `corridor-spokes-cut-off` | Servers cannot ping the hub through the tunnel for 10 minutes | High |
+| `corridor-servers-failing` | Servers are Failed, Stale or Never Reported for 15 minutes | Medium |
+| `corridor-desk-certificate` | The Desk certificate has under 21 days left, so renewal failed | Medium, High under 3 days |
+
+Turning **Send Telemetry** off fires `corridor-silent` until the old samples expire after 2 days, so silence it in Beacon.
 
 ## Database recovery
 

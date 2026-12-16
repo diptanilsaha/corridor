@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import frappe
+import requests
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -538,9 +539,9 @@ class TestVPNNetwork(VPNTestCase):
             "corridor_datum_token": "t",
         }
         with self.assertRaises(frappe.ValidationError):
-            self.save_network(telemetry="Site Config")
+            self.save_network(send_telemetry=1, telemetry="Site Config")
         with patch.dict(frappe.conf, datum):
-            self.save_network(telemetry="Site Config")
+            self.save_network(send_telemetry=1, telemetry="Site Config")
         with tempfile.TemporaryDirectory() as benches:
             config = Path(benches) / "common_config.toml"
             network = frappe.get_doc("VPN Network")
@@ -572,14 +573,15 @@ class TestVPNNetwork(VPNTestCase):
         def send():
             with (
                 patch.dict(frappe.conf, datum),
-                patch("corridor.corridor.telemetry.make_post_request") as post,
+                patch("corridor.corridor.telemetry.requests.post") as post,
             ):
                 self.act("Administrator", send_telemetry)
             return post
 
+        self.assertFalse(frappe.get_doc("VPN Network").send_telemetry)
         self.assertFalse(send().called)
         with patch.dict(frappe.conf, datum):
-            self.save_network(telemetry="Site Config")
+            self.save_network(send_telemetry=1, telemetry="Site Config")
         post = send()
         self.assertEqual(post.call_args.args, ("https://datum.example.test/v1/ingest",))
         self.assertEqual(post.call_args.kwargs["headers"], {"Authorization": "Bearer t"})
@@ -607,6 +609,27 @@ class TestVPNNetwork(VPNTestCase):
         self.assertFalse(
             {name for row in samples for name in row["labels"]} - {"kind", "status", "interface"}
         )
+        self.assertNotIn(("corridor_desk_certificate_expiry_seconds", ()), values)
+        values = {"https_entrance": 1, "desk_https": 1, "desk_certificate_expires": add_days(today(), 30)}
+        frappe.db.set_single_value("VPN Network", values)
+        (row,) = (
+            row
+            for row in send().call_args.kwargs["json"]["samples"]
+            if row["metric"] == "corridor_desk_certificate_expiry_seconds"
+        )
+        self.assertAlmostEqual(row["value"] / 86400, 30, delta=1)
+        title = "Corridor telemetry failed"
+        logged = frappe.db.count("Error Log", {"method": title})
+        with (
+            patch.dict(frappe.conf, datum),
+            patch(
+                "corridor.corridor.telemetry.requests.post", side_effect=requests.ConnectionError("refused")
+            ),
+        ):
+            self.act("Administrator", send_telemetry)
+        self.assertEqual(frappe.db.count("Error Log", {"method": title}), logged + 1)
+        self.save_network(send_telemetry=0)
+        self.assertFalse(send().called)
 
     def test_system_fields_keep_their_values(self):
         device = self.device()

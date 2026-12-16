@@ -50,9 +50,10 @@ class VPNNetwork(Document):
         onboarding_minutes: DF.Int
         retired_addresses: DF.JSON | None
         revision: DF.Int
+        send_telemetry: DF.Check
         stale_minutes: DF.Int
         subnet: DF.Data | None
-        telemetry: DF.Literal["", "Pilot", "Site Config"]
+        telemetry: DF.Literal["Pilot", "Site Config"]
         vpn_only_desk: DF.Check
     # end: auto-generated types
 
@@ -87,7 +88,7 @@ class VPNNetwork(Document):
             frappe.throw(_("Stale After must be at least 2 minutes, as spokes report about once a minute"))
         self.validate_hub(before.hub)
         DeskEntrance(self).validate(before)
-        if self.telemetry and self.telemetry != before.telemetry:
+        if self.send_telemetry and (not before.send_telemetry or self.telemetry != before.telemetry):
             Telemetry(self).get_credential()
         if any(
             self.get(field) != before.get(field)

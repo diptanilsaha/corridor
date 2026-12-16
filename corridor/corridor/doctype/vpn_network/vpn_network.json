@@ -18,6 +18,7 @@
     "vpn_only_desk",
     "onboarding_minutes",
     "guest_requests",
+    "send_telemetry",
     "telemetry",
     "desk_section",
     "https_entrance",
@@ -116,11 +117,21 @@
       "description": "Requests from visitors who are not signed in, outside sign-in. See Guest requests in the host guide."
     },
     {
+      "fieldname": "send_telemetry",
+      "label": "Send Telemetry",
+      "fieldtype": "Check",
+      "default": "0",
+      "description": "Sends VPN health to Datum every 5 minutes. See Telemetry in the host guide."
+    },
+    {
       "fieldname": "telemetry",
-      "label": "Datum Telemetry",
+      "label": "Datum Credential",
       "fieldtype": "Select",
-      "options": "\nPilot\nSite Config",
-      "description": "Sends VPN health to Datum every 5 minutes. Off when empty. See Telemetry in the host guide."
+      "options": "Pilot\nSite Config",
+      "default": "Pilot",
+      "depends_on": "send_telemetry",
+      "mandatory_depends_on": "send_telemetry",
+      "description": "Pilot uses this server's Datum credential, which Pilot renews. Site Config uses corridor_datum_endpoint and corridor_datum_token."
     },
     {
       "fieldname": "desk_section",

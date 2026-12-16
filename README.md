@@ -27,6 +27,7 @@ Engineer devices --WireGuard--> Hub --WireGuard--> Servers (Central, Atlas, Carg
 | `corridor/corridor/telemetry.py` | Optional VPN health counts for Datum |
 | `corridor/www/` | The `/use-vpn` page and the hub's public CA certificate |
 | `corridor/host.py` | The host agent: `enroll`, `update`, `upgrade`, `units`, `entrance`. Standard library only |
+| `beacon/` | Beacon alert rules, charts and runbooks for the hub's telemetry |
 | `deploy/` | The [host guide](deploy/README.md) |
 
 ## Roles

@@ -1,13 +1,13 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time
 from pathlib import Path
 
 import frappe
+import requests
 import tomllib
 from frappe import _
-from frappe.integrations.utils import make_post_request
 from frappe.query_builder import DocType
 from frappe.query_builder.functions import Count, Max, Sum
-from frappe.utils import add_to_date, cint, get_bench_path, now_datetime
+from frappe.utils import add_to_date, cint, get_bench_path, getdate, now_datetime
 
 from corridor.corridor.request_check import CONNECTED_MINUTES
 
@@ -40,17 +40,23 @@ class Telemetry:
     @classmethod
     def send_from_hub(cls):
         network = frappe.get_doc("VPN Network")
-        if frappe.conf.get("corridor_interface") and network.hub and network.telemetry:
+        if not (frappe.conf.get("corridor_interface") and network.hub and network.send_telemetry):
+            return
+        try:
             cls(network).send()
+        except (frappe.ValidationError, OSError, ValueError):
+            # Frappe keeps no log of a failed cron job.
+            frappe.log_error("Corridor telemetry failed")
 
     def send(self):
         endpoint, token = self.get_credential()
-        make_post_request(
+        response = requests.post(
             f"{endpoint}/v1/ingest",
             headers={"Authorization": f"Bearer {token}"},
             json={"samples": self.get_samples()},
             timeout=10,
         )
+        response.raise_for_status()
 
     def get_samples(self) -> list[dict]:
         """Counts only: no series per server or device."""
@@ -58,6 +64,7 @@ class Telemetry:
         self.add_traffic(frappe.conf.get("corridor_interface"))
         self.add_statuses()
         self.add_hub_pings()
+        self.add_certificate()
         return self.rows
 
     def add(self, metric: str, value: float, **labels: str):
@@ -105,6 +112,13 @@ class Telemetry:
         self.add("corridor_servers_hub_unreachable", cint(unreachable))
         if slowest:
             self.add("corridor_hub_rtt_max_seconds", slowest / 1000)
+
+    def add_certificate(self):
+        """Only while the hub serves HTTPS."""
+        network = self.network
+        if network.https_entrance and network.desk_https and network.desk_certificate_expires:
+            expires = datetime.combine(getdate(network.desk_certificate_expires), time.min, UTC)
+            self.add("corridor_desk_certificate_expiry_seconds", (expires - self.now).total_seconds())
 
 
 def send_telemetry():
