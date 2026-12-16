@@ -158,17 +158,20 @@ class VPNNetwork(Document):
     def record_handshakes(handshakes: dict[str, int]):
         """Store each member's latest handshake from the hub. Moves under a minute are not written,
         so an active peer costs about one write per WireGuard rekey. An older report never moves it back."""
+        received = time.time()
         for doctype in MEMBER_ROLES:
+            changes = {}
             fields = ["name", "public_key", "last_handshake"]
             for member in frappe.qb.get_query(doctype, fields=fields, for_update=True).run(as_dict=True):
                 seconds = handshakes.get(member.public_key)
-                if not seconds:
+                if not seconds or seconds > received:  # a hub clock running ahead
                     continue
                 seen = convert_utc_to_system_timezone(datetime.fromtimestamp(seconds, UTC)).replace(
                     tzinfo=None
                 )
                 if not member.last_handshake or (seen - member.last_handshake).total_seconds() >= 60:
-                    frappe.db.set_value(doctype, member.name, "last_handshake", seen, update_modified=False)
+                    changes[member.name] = {"last_handshake": seen}
+            frappe.db.bulk_update(doctype, changes, update_modified=False)
 
     @staticmethod
     def get_server_status(server, membership: Membership, deadline) -> str:
@@ -302,20 +305,28 @@ class VPNNetwork(Document):
         )
 
     def on_user_change(self, user, method: str):
-        """Track owner eligibility changes; keep the hub eligible."""
+        """Refuse a User change in `validate`, before Frappe writes it: its save commits when it signs the
+        user out for a changed user type. Then track owner eligibility."""
         roles = {row.role for row in user.roles}
-        previous = user.get_doc_before_save()
-        had = {row.role for row in previous.roles} if previous and previous.enabled else set()
         hub_user = frappe.db.get_value("VPN Server", self.hub, "user", for_update=True) if self.hub else None
         if hub_user == user.name and (method == "on_trash" or not user.enabled or "VPN Host" not in roles):
             frappe.throw(_("The hub account must stay enabled with the VPN Host role"))
-        if any(
-            frappe.db.get_value(doctype, {owner: user.name, "enabled": 1}, for_update=True)
+        if not self.has_members(user.name):
+            return
+        if method != "validate":
+            self.advance_revision()
+            return
+        previous = user.get_doc_before_save()
+        previous_roles = {row.role for row in previous.roles} if previous and previous.enabled else set()
+        if self.hub and user.enabled and (roles - previous_roles) & set(MEMBER_ROLES.values()):
+            Membership.load(self, user=user).validate_access_rules()
+
+    @staticmethod
+    def has_members(user: str) -> bool:
+        return any(
+            frappe.db.get_value(doctype, {owner: user, "enabled": 1}, for_update=True)
             for doctype, owner in MEMBER_OWNERS.items()
-        ):
-            self.advance_revision(
-                adds_rules=bool(user.enabled and (roles - had) & set(MEMBER_ROLES.values()))
-            )
+        )
 
 
 class VPNMember(Document):
@@ -356,10 +367,10 @@ class VPNMember(Document):
     def on_update(self):
         if self.has_value_changed("enabled") or self.has_value_changed("public_key"):
             before = self.get_doc_before_save()
-            joins = bool(
+            is_joining = bool(
                 self.enabled and self.public_key and not (before and before.enabled and before.public_key)
             )
-            VPNNetwork.load_locked().advance_revision(adds_rules=joins)
+            VPNNetwork.load_locked().advance_revision(adds_rules=is_joining)
 
     def on_trash(self):
         """Frappe has locked this row already, so a concurrent change may deadlock and be retried."""

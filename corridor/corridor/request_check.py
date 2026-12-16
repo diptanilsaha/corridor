@@ -201,7 +201,13 @@ class RequestCheck:
         if not self.network.vpn_only_desk:
             return
         device, sessions = DocType("VPN Device"), DocType("Sessions")
-        firsts = frappe.qb.from_(device).select(device.owner, Min(device.creation)).groupby(device.owner)
+        firsts = (
+            frappe.qb.from_(device)
+            .select(device.owner, Min(device.creation))
+            # Only owners signed in now, so the job stays small however many devices exist.
+            .where(device.owner.isin(frappe.qb.from_(sessions).select(sessions.user).distinct()))
+            .groupby(device.owner)
+        )
         ends = {}
         for user, first in firsts.run():
             end = add_to_date(first, minutes=cint(self.network.onboarding_minutes))
@@ -233,6 +239,10 @@ def check_request():
 
 def end_onboarding_sessions():
     RequestCheck(frappe.get_cached_doc("VPN Network")).end_onboarding_sessions()
+
+
+def extend_bootinfo(bootinfo):
+    bootinfo.corridor_connected_minutes = CONNECTED_MINUTES
 
 
 @frappe.whitelist(allow_guest=True, methods=["GET"])  # nosemgrep

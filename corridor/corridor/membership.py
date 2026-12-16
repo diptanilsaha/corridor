@@ -1,4 +1,5 @@
 from collections import defaultdict
+from functools import cached_property
 from typing import TYPE_CHECKING
 
 import frappe
@@ -24,12 +25,13 @@ class Membership:
         self.members = members
 
     @classmethod
-    def load(cls, network: "VPNNetwork", name: str | None = None) -> "Membership":
-        """Enabled members with enabled, eligible owners. With `name`, only that member and the hub."""
+    def load(cls, network: "VPNNetwork", name: str | None = None, user=None) -> "Membership":
+        """Enabled members with enabled, eligible owners. With `name`, only that member and the hub. With
+        `user`, a User about to be saved, its members count by its new roles and Enabled."""
         names = [network.hub, name] if name and name != network.hub else None
         members = {}
         for doctype, role in MEMBER_ROLES.items():
-            for row in cls.get_members(doctype, role, names):
+            for row in cls.get_members(doctype, role, names, user):
                 members[row.name] = frappe._dict(row, doctype=doctype)
         hub = members.get(network.hub)
         if not hub:
@@ -37,25 +39,29 @@ class Membership:
         return cls(network, hub, dict(sorted(members.items())))
 
     @staticmethod
-    def get_members(doctype: str, role: str, names: list[str] | None) -> list[dict]:
-        member, user, has_role = DocType(doctype), DocType("User"), DocType("Has Role")
+    def get_members(doctype: str, role: str, names: list[str] | None, user=None) -> list[dict]:
+        member, users, has_role = DocType(doctype), DocType("User"), DocType("Has Role")
         owner = member[MEMBER_OWNERS[doctype]]
         owners_with_role = (
             frappe.qb.from_(has_role)
             .select(has_role.parent)
-            .where((has_role.role == role) & (has_role.parenttype == "User"))
+            # By owner, so it uses the parent index and locks only these owners' roles.
+            .where((has_role.parent == owner) & (has_role.role == role) & (has_role.parenttype == "User"))
             # The outer lock does not reach a subquery, which would read the transaction's older snapshot.
             .for_update()
         )
+        # Frappe gives Administrator every role without Has Role rows.
+        is_eligible = (users.enabled == 1) & (owner.isin(owners_with_role) | (owner == "Administrator"))
+        if user and user.enabled and role in {row.role for row in user.roles}:
+            is_eligible |= owner == user.name
+        elif user:
+            is_eligible &= owner != user.name
         query = (
             frappe.qb.from_(member)
-            .join(user)
-            .on(user.name == owner)
+            .join(users)
+            .on(users.name == owner)
             .select(member.star)
-            # Frappe gives Administrator every role without Has Role rows.
-            .where((member.enabled == 1) & (user.enabled == 1))
-            .where(owner.isin(owners_with_role) | (owner == "Administrator"))
-            .where(member.public_key.isnotnull())
+            .where((member.enabled == 1) & is_eligible & member.public_key.isnotnull())
             .for_update()
         )
         if names:
@@ -114,7 +120,12 @@ class Membership:
 
     def validate_access_rules(self):
         """The hub's agent refuses more, so it would keep its old configuration."""
-        rules = len(self.get_access()["rules"])
+        if not self.network.access_control:
+            return
+        rules = 0
+        for peer in self.members.values():
+            if peer.doctype == "VPN Device":
+                rules += len(self.grants.get(peer.owner, ()))
         if rules > MAX_ACCESS_RULES:
             frappe.throw(
                 _(
@@ -140,20 +151,26 @@ class Membership:
         }
         if not self.network.access_control:
             return access
-        addresses = {service.name: service.address for service in services}
-        grants = defaultdict(list)
-        for grant in frappe.qb.get_query(
-            "VPN Access", fields=["server", "user", "ports"], order_by="server asc", for_update=True
-        ).run(as_dict=True):
-            if grant.server in addresses:
-                grants[grant.user].append(grant)
         for device in (peer for peer in self.members.values() if peer.doctype == "VPN Device"):
-            for grant in grants[device.owner]:
+            for grant in self.grants.get(device.owner, ()):
                 access["rules"].append(
                     {
                         "source": device.address,
-                        "destination": addresses[grant.server],
+                        "destination": self.members[grant.server].address,
                         "ports": grant.ports or "",
                     }
                 )
         return access
+
+    @cached_property
+    def grants(self) -> dict[str, list[dict]]:
+        """Each engineer's grants to active services, by server name."""
+        grants = defaultdict(list)
+        query = frappe.qb.get_query(
+            "VPN Access", fields=["server", "user", "ports"], order_by="server asc", for_update=True
+        )
+        for grant in query.run(as_dict=True):
+            server = self.members.get(grant.server)
+            if server and server.doctype == "VPN Server" and server.name != self.hub.name:
+                grants[grant.user].append(grant)
+        return grants

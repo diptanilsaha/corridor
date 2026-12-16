@@ -28,9 +28,9 @@ class SetupChecklist:
     def get_steps(self) -> list[dict]:
         network, hub, entrance = self.network, self.hub, DeskEntrance(self.network)
         return [
-            self.step("subnet", _("Choose the subnet"), bool(network.subnet)),
-            self.step("hub", _("Enroll the hub"), bool(network.hub), **self.get_hub_candidate()),
-            self.step(
+            self.get_step("subnet", _("Choose the subnet"), bool(network.subnet)),
+            self.get_step("hub", _("Enroll the hub"), bool(network.hub), **self.get_hub_candidate()),
+            self.get_step(
                 "agent",
                 _("Hub agent is running"),
                 self.is_hub_running,
@@ -38,15 +38,15 @@ class SetupChecklist:
                 problem=hub.status if hub.status in PROBLEMS else None,
                 wake_missing=hub.wake_missing,
             ),
-            self.step(
+            self.get_step(
                 "entrance",
                 _("Sign in over the VPN"),
                 bool(frappe.cache.get_value(ENTRANCE_SEEN)),
                 url=entrance.get_url(),
                 certificate_problem=entrance.certificate_problem,
             ),
-            self.step("vpn_only", _("Turn on VPN-Only Desk"), bool(network.vpn_only_desk)),
-            self.step("guests", _("Deny guest requests"), network.guest_requests == "Deny"),
+            self.get_step("vpn_only", _("Turn on VPN-Only Desk"), bool(network.vpn_only_desk)),
+            self.get_step("guests", _("Deny guest requests"), network.guest_requests == "Deny"),
         ]
 
     @property
@@ -56,7 +56,7 @@ class SetupChecklist:
         return bool(hub.reported_at) and hub.status not in PROBLEMS and not hub.wake_missing
 
     @staticmethod
-    def step(key: str, label: str, done: bool, **data) -> dict:
+    def get_step(key: str, label: str, done: bool, **data) -> dict:
         return {"key": key, "label": label, "done": done, **data}
 
     def get_hub_candidate(self) -> dict:

@@ -39,6 +39,8 @@ Browsers treat `http://<hub VPN address>` as insecure, so they hide WebCrypto an
 
 Then the entrance serves Desk on port 443, and port 80 redirects to HTTPS. A device without the CA sees a certificate error. Desk links switch to HTTPS once the hub reports it. VPN Network shows certificate errors. Read details with `journalctl -u corridor-entrance`.
 
+If a file in `/var/lib/corridor/ca/` is damaged or missing, or a renewal fails, the entrance keeps serving what it served before and VPN Network shows the error. Restore the folder from a backup. Removing it makes a new CA, which every device must trust again.
+
 ## Add a spoke
 
 Create a VPN Server and run its command as root on the server, or in its cloud-init user data. It makes the keys on the host, sends only the public key, and installs the agent with its timer. The command works once. If the window closes or the host is rebuilt, use **New Enrollment**.
@@ -54,8 +56,8 @@ Keep `/var/lib/corridor` on every host. Its revision watermark rejects stale dat
 | Watch | The VPN Server list shows each server's status, and **VPN Server Health** notifies managers in Desk when one turns Failed or Stale and when it recovers. The VPN Device list shows when each device last connected. |
 | Limit access | Create a VPN Access record per engineer and server, then turn on **Access Control**. Until then, every device reaches every server. |
 | Free an address | Delete the member. Its address is free once the hub applies the deletion. |
-| Rotate a key | Device: **New Configuration**. Spoke: **New Enrollment**, then on the spoke run `sudo systemctl disable --now corridor-update.timer wg-quick@cor0`, remove `/etc/wireguard/cor0.conf` and `/etc/corridor/host.json`, and run the new command. Hub: on the hub, make a key with `wg genkey`, put it in `/etc/wireguard/cor0.conf` and on `cor0` with `wg set cor0 private-key`, and set `public_key` in `/etc/corridor/host.json` to its `wg pubkey`. Then set **WireGuard Public Key** on the hub's VPN Server, update `hub_public_key` in `host.json` on every spoke, and ask engineers for **New Configuration**. |
-| Upgrade an agent | When a server shows **Outdated Agent**, run `sudo python3 /opt/corridor/host.py upgrade --config /etc/corridor/host.json` on it. On the hub, changed firewall rules reload, and member access pauses until the agent runs again, a few seconds. |
+| Rotate a key | Device: **New Configuration**. Spoke: **New Enrollment**, then on the spoke run `sudo systemctl disable --now corridor-update.timer wg-quick@cor0`, remove `/etc/wireguard/cor0.conf` and `/etc/corridor/host.json`, and run the new command. Hub: on the hub, pause updates as in step 1 of [Database recovery](#database-recovery), make a key with `wg genkey`, put it in `/etc/wireguard/cor0.conf` and on `cor0` with `wg set cor0 private-key`, and set `public_key` in `/etc/corridor/host.json` to its `wg pubkey`. Then set **WireGuard Public Key** on the hub's VPN Server, start the hub's updates again, update `hub_public_key` in `host.json` on every spoke, and ask engineers for **New Configuration**. Check that every server reports again and that a device connects. |
+| Upgrade an agent | When a server shows **Outdated Agent**, run `sudo python3 /opt/corridor/host.py upgrade --config /etc/corridor/host.json` on it. On the hub, changed firewall rules reload, and member access pauses until the agent runs again, a few seconds. If an upgrade stops partway, compare `/opt/corridor/host.py` and the `corridor-*` units in `/etc/systemd/system/` with the release, then run it again. |
 | Rotate a host token | Change the host user's API secret and `token` in `host.json`. |
 
 Agent errors name the failed stage, and a detail only when it holds no secrets. Read them with `journalctl -u corridor-update`, then check that stage on the host.
@@ -103,18 +105,19 @@ SELECT resource_id, value FROM datum.latest_value(metric = 'corridor_hub_apply_s
 
 Schedule site backups. A restored backup may miss revocations.
 
-1. Stop `corridor-update.timer` on every host, and `corridor-update.path` on the hub. Keep VPN traffic isolated.
+1. Isolate VPN traffic. Run `sudo systemctl stop corridor-update.timer` on every host, and also stop `corridor-update.path` on the hub. A stopped timer leaves a running update alone, so wait until `systemctl is-active corridor-update.service` prints `inactive` on each.
 2. Note the highest revision in any host's `/var/lib/corridor/revision.json`.
-3. Fix owners, keys and enablement in the VPN forms.
+3. Restore the site with its encryption key, and on each host `/etc/wireguard/cor0.conf`, `/etc/corridor/host.json` and `/var/lib/corridor/`. Then reconcile owners, roles, enablement, keys, grants and deleted members in the VPN forms with what changed since the backup.
 4. Raise the revision above it in `bench --site <site> console`:
 
     ```python
     from corridor.corridor.doctype.vpn_network.vpn_network import VPNNetwork
 
+    highest_observed_revision = int(input("Highest host revision: "))
     network = VPNNetwork.load_locked()
     network.revision = max(network.revision, highest_observed_revision)
     network.advance_revision()
     frappe.db.commit()
     ```
 
-5. Start the agents again. Restore traffic once every server is Current. Never delete watermarks or lower revisions.
+5. Start the timers and the path unit again. Before you restore traffic, check that every server reports Current at the new revision and that revoked members cannot connect. Never delete watermarks or lower revisions.

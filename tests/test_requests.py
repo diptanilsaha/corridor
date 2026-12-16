@@ -65,11 +65,14 @@ class MembershipTests(VPNRequests, unittest.TestCase):
     def tearDownClass(cls):
         # Frappe queues a Contact sync after User saves. Let the worker finish this site's jobs, or the next
         # suite's User saves conflict with them.
-        for _ in range(60):
-            if not get_jobs(site=SITE)[SITE]:
-                break
-            time.sleep(1)
-        frappe.destroy()
+        try:
+            for _ in range(60):
+                if not get_jobs(site=SITE)[SITE]:
+                    return
+                time.sleep(1)
+            raise AssertionError(f"Jobs still active on {SITE} after 60 seconds. Check the test worker.")
+        finally:
+            frappe.destroy()
 
     def setUp(self):
         frappe.set_user("Administrator")
@@ -332,6 +335,29 @@ class MembershipTests(VPNRequests, unittest.TestCase):
         self.assertTrue(frappe.db.get_value("Has Role", roles))  # still the old snapshot
         members = Membership.load(VPNNetwork.load_locked()).members
         self.assertNotIn(device.name, members)
+
+    def test_a_refused_role_change_saves_nothing(self):
+        """Frappe commits a User save that changes the user type when it signs the user out, so the rule
+        limit refuses the change before Frappe writes it."""
+        atlas = self.server(SPOKE, key(2), label="atlas")
+        self.device()
+        self.grant(atlas.name)
+        self.save_network(access_control=1)
+        self.update("User", ENGINEER, actor="Administrator", roles=[])
+        sid = self.add_session(ENGINEER)
+        frappe.db.commit()  # session_ids reads after a rollback  # nosemgrep
+        revision, role = self.revision(), [{"role": ROLES[ENGINEER]}]
+        with (
+            patch("corridor.corridor.membership.MAX_ACCESS_RULES", 0),
+            self.assertRaisesRegex(frappe.ValidationError, "over the 0 it accepts"),
+        ):
+            self.update("User", ENGINEER, actor="Administrator", roles=role)
+        self.assertIn(sid, self.session_ids(ENGINEER))
+        self.assertEqual(frappe.db.get_value("User", ENGINEER, "user_type"), "Website User")
+        self.assertEqual(self.revision(), revision)
+        self.update("User", ENGINEER, actor="Administrator", roles=role)
+        self.assertNotIn(sid, self.session_ids(ENGINEER))
+        self.assertGreater(self.revision(), revision)
 
     @staticmethod
     def login_key(user):

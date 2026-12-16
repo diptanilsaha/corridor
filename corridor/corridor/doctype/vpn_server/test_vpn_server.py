@@ -168,6 +168,10 @@ class TestVPNServer(VPNTestCase):
                 enrollment = self.enrollment(server.name)
                 self.assertNotIn("command", enrollment)
                 self.assertIn("host_name", enrollment["error"])
+        # The shell would read the brackets of an IPv6 address as a pattern.
+        with patch.dict(frappe.conf, {"host_name": "https://[2001:db8::1]"}):
+            command = self.enrollment(server.name)["command"]
+        self.assertIn("--url 'https://[2001:db8::1]' --server", command)
 
     def test_the_first_server_enrolls_as_the_hub(self):
         """Until the network has a hub, the command enrolls the server as one, woken by this site."""

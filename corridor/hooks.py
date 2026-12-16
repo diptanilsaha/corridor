@@ -20,6 +20,7 @@ fixtures = [{"dt": "Role", "filters": [["name", "in", ["VPN Manager", "VPN Engin
 after_install = "corridor.corridor.doctype.vpn_network.vpn_network.after_install"
 user_invitation = {"allowed_roles": {"VPN Manager": ["VPN Engineer"]}}
 auth_hooks = ["corridor.corridor.request_check.check_request"]
+extend_bootinfo = "corridor.corridor.request_check.extend_bootinfo"
 page_renderer = ["corridor.www.corridor_desk_ca.DeskCAPage"]
 
 override_whitelisted_methods = {
@@ -27,6 +28,7 @@ override_whitelisted_methods = {
 }
 doc_events = {
     "User": {
+        "validate": "corridor.corridor.doctype.vpn_network.vpn_network.on_user_change",
         "on_update": "corridor.corridor.doctype.vpn_network.vpn_network.on_user_change",
         "on_trash": "corridor.corridor.doctype.vpn_network.vpn_network.on_user_change",
     }

@@ -22,20 +22,22 @@ class VPNDeviceForm {
 			frm.doc.enabled || frm.is_new() ? "" : __("Disabled."),
 			"orange"
 		);
-		if (!frm.is_new()) frm.add_custom_button(__("New Configuration"), () => this.new_configuration());
+		if (!frm.is_new() && frm.doc.enabled) frm.add_custom_button(__("New Configuration"), () => this.new_configuration());
 		if (frm.doc.__onload?.ca_fingerprint) frm.add_custom_button(__("Download CA Certificate"), () => this.download_ca());
 	}
 
 	async before_save() {
 		const frm = this.frm;
+		// Keys from a failed save, or another device, do not match this public key.
+		if (frm.vpn_keys?.public_key !== frm.doc.public_key) frm.vpn_keys = null;
+		// A disabled device gets no configuration, so a private key made here would be lost.
+		if (!frm.doc.enabled && (!frm.doc.public_key || frm.vpn_keys)) {
+			frappe.throw(__("Enable the device to make its keys, or enter its WireGuard public key."));
+		}
 		if (!frm.doc.public_key) {
-			// A disabled device gets no configuration, so its new private key would be lost.
-			if (!frm.doc.enabled) frappe.throw(__("Enable the device to make its keys, or enter its WireGuard public key."));
 			frm.vpn_keys = await VPNDeviceForm.generate_keys();
 			frm.doc.public_key = frm.vpn_keys.public_key;
 		}
-		// Keys from a failed save, or another device, do not match this public key.
-		if (frm.vpn_keys?.public_key !== frm.doc.public_key) frm.vpn_keys = null;
 		frm.vpn_download = frm.is_new() || Boolean(frm.vpn_keys);
 	}
 
@@ -49,10 +51,6 @@ class VPNDeviceForm {
 
 	new_configuration() {
 		const frm = this.frm;
-		if (!frm.doc.enabled) {
-			frappe.msgprint(__("Enable the device first. A disabled device has no configuration to download."));
-			return;
-		}
 		frappe.confirm(
 			__("Make new keys for {0}? Its current configuration stops working once the hub applies the change.", [
 				frappe.utils.escape_html(frm.doc.label),

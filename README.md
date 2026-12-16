@@ -1,6 +1,6 @@
 # Corridor
 
-A Frappe app that runs a hub-and-spoke WireGuard network for internal servers and engineer devices ([frappe/central#641](https://github.com/frappe/central/issues/641)). Not in production yet.
+A Frappe app that runs a hub-and-spoke WireGuard network for internal servers and engineer devices ([frappe/central#641](https://github.com/frappe/central/issues/641)).
 
 ```text
 Engineer devices --WireGuard--> Hub --WireGuard--> Servers (Central, Atlas, Cargo, ...)
@@ -20,7 +20,7 @@ Engineer devices --WireGuard--> Hub --WireGuard--> Servers (Central, Atlas, Carg
 | `corridor/corridor/doctype/vpn_device` | An engineer's device and its configuration |
 | `corridor/corridor/doctype/vpn_access` | One engineer's access to one server, optionally on some ports |
 | `corridor/corridor/membership.py` | Active members, and the configuration each host applies |
-| `corridor/corridor/request_check.py` | Who reaches the site: guests only sign-in, VPN-only staff only over the VPN |
+| `corridor/corridor/request_check.py` | Who reaches the site: guest policy (see [Guest requests](deploy/README.md#guest-requests) in the host guide), VPN-only staff only over the VPN |
 | `corridor/corridor/desk_entrance.py` | The hub's HTTPS entrance to Desk: hostname, hub reports, the Desk URL and certificate problems |
 | `corridor/corridor/checklist.py` | The setup checklist on VPN Network |
 | `corridor/corridor/invitations.py` | Pending engineer invitations and the state of their emails |
@@ -50,7 +50,7 @@ The hub allows servers to reach each other and devices to reach servers. Nothing
 
 ```sh
 bench --site <test site> run-tests --app corridor
-PYTHONPATH=.:tests python -m unittest discover -s tests
+(cd sites && PYTHONPATH=../apps/corridor/tests ../env/bin/python -m unittest test_host test_network test_requests)
 ```
 
-The first runs the DocType tests. The second needs a bench Python, and runs the tests that need real HTTP and several connections. Set `VPN_TEST_SITE` and an absolute `VPN_TEST_SITES_PATH` to a throwaway site with `corridor_test_site: 1`; both wipe VPN records. The host agent tests need no site.
+The first runs the DocType tests. The second runs from the bench folder, and runs the tests that need real HTTP and several connections. Set `VPN_TEST_SITE` and an absolute `VPN_TEST_SITES_PATH` to a throwaway site with `corridor_test_site: 1`; both wipe VPN records. The host agent tests need no site.

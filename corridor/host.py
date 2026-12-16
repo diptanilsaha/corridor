@@ -513,7 +513,7 @@ class ControlPlane:
             raw = response.read(MAX_RESPONSE_BYTES + 1)
         if len(raw) > MAX_RESPONSE_BYTES:
             raise MissingRequirement(
-                "The app's response is over 4 MiB. Upgrade the app, which refuses such changes."
+                "The app's response is over 4 MiB. Check that the app and this agent are the same version."
             )
         return json.loads(raw)["message"]
 
@@ -541,7 +541,7 @@ class Host:
                     revision,
                     digest,
                     handshakes=handshakes,
-                    wake=self.get_wake_time() is not None,
+                    wake=self.get_wake_time_nanoseconds() is not None,
                     entrance=Entrance.get_served(state),
                 )
             else:
@@ -549,9 +549,9 @@ class Host:
 
         # systemd drops a wake that comes while the agent runs, so the agent runs again.
         for _ in range(3):
-            woken = self.get_wake_time()
+            woken = self.get_wake_time_nanoseconds()
             result = self.converge(state, control_plane.get_configuration, report)
-            if self.get_wake_time() == woken:
+            if self.get_wake_time_nanoseconds() == woken:
                 break
         return result
 
@@ -562,7 +562,7 @@ class Host:
         if not path.exists() or path.read_text() != text:
             Installer.write(path, text, 0o600)
 
-    def get_wake_time(self) -> int | None:
+    def get_wake_time_nanoseconds(self) -> int | None:
         wake = self.config.get("wake")
         try:
             return Path(wake).stat().st_mtime_ns if wake else None
@@ -639,12 +639,17 @@ class Host:
             WireGuard.parse_hostname(snapshot["desk_hostname"])
         if "https_entrance" in snapshot and snapshot["https_entrance"] is not True:
             raise ValueError("Invalid HTTPS entrance setting")
+        self.validate_peers(snapshot)
+        self.validate_access(snapshot)
+
+    def validate_peers(self, snapshot: dict):
+        """Unique keys and addresses in the subnet. The hub routes each peer's address, a spoke only the
+        pinned hub, which routes the subnet."""
         peers = snapshot["peers"]
         if not isinstance(peers, list) or len(peers) > MAX_PEERS:
             raise ValueError("Invalid peer list")
         if snapshot["topology"] == "spoke" and len(peers) > 1:
             raise ValueError("A spoke may connect only to the pinned hub")
-
         keys, addresses = {self.public_key}, {self.address}
         for peer in peers:
             if set(peer) != PEER_FIELDS:
@@ -662,7 +667,6 @@ class Host:
                 if key != self.config.get("hub_public_key") or peer["allowed_ips"] != str(self.subnet):
                     raise ValueError("Only the pinned hub may route the subnet")
                 WireGuard.parse_endpoint(peer["endpoint"])
-        self.validate_access(snapshot)
 
     def validate_access(self, snapshot: dict):
         """The hub always gets rules and spokes none; every address and port list must be well formed."""
@@ -1056,19 +1060,13 @@ class Entrance:
         self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
         with (self.state / "entrance.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            previous = self.get_served(self.state)
             try:
-                wanted, recorded = (
-                    self.read(self.state / "desk.json"),
-                    self.read(self.certificates / "ca.json"),
-                )
+                wanted, recorded = self.get_settings()
             except MissingRequirement as damaged:
-                # Keep serving as before, since a new CA needs every device to trust it again, and tell Desk.
-                served = self.get_served(self.state) or {**dict.fromkeys(ENTRANCE_FIELDS), "https": False}
-                Installer.write(
-                    self.state / "entrance.json", json.dumps({**served, "error": str(damaged)}) + "\n", 0o600
-                )
+                self.record_error(previous, str(damaged))
                 raise
-            name = wanted.get("name") and WireGuard.parse_hostname(wanted["name"])
+            name = wanted["name"]
             # `name` tells the app which Desk Hostname this serves, so it never links to one still pending.
             served = {**dict.fromkeys(ENTRANCE_FIELDS), "https": False, "name": name}
             try:
@@ -1076,23 +1074,69 @@ class Entrance:
                 served.update(self.keep_certificates(name, recorded))
             except (OSError, subprocess.SubprocessError) as failed:
                 served["error"] = f"Could not make the hub's certificate: {self.describe(failed)}"
-            https = wanted.get("https") is True and served["expires"] is not None
+                if previous and previous["https"]:  # its current pair still serves
+                    self.record_error(previous, served["error"])
+                    raise
+            https = wanted["https"] and served["expires"] is not None
             try:
                 self.stage = "entrance"
                 host = name or self.config["address"]
                 self.installer.install_entrance(self.config, host if https else None, self.certificates)
-                served["https"] = https
             except ValueError as rejected:
-                served["error"] = str(rejected)
+                self.record_error(previous or served, str(rejected))
                 raise
             except (OSError, subprocess.SubprocessError) as failed:
-                served["error"] = f"Could not reload nginx: {self.describe(failed)}"
+                self.record_error(previous or served, f"Could not reload nginx: {self.describe(failed)}")
                 raise
-            finally:
-                Installer.write(self.state / "entrance.json", json.dumps(served) + "\n", 0o600)
+            served["https"] = https
+            Installer.write(self.state / "entrance.json", json.dumps(served) + "\n", 0o600)
             return served
 
-    def keep_certificates(self, name: str | None, recorded: dict) -> dict:
+    def get_settings(self) -> tuple[dict, dict | None]:
+        """What desk.json asks for, and what ca.json says the CA was made for. Once a CA exists, a damaged
+        or missing record stops the run: a new CA would need every device to trust it again."""
+        has_ca = any((self.certificates / file).exists() for file in ("ca.json", "ca.crt", "ca.key"))
+        desk = self.state / "desk.json"
+        try:
+            # Before the update agent first writes it, a new hub serves HTTP at its VPN address.
+            wanted = self.read(desk) or (None if has_ca else {"name": None, "https": False})
+            if not (wanted and set(wanted) == {"name", "https"} and type(wanted["https"]) is bool):
+                raise ValueError("Unexpected settings")
+            self.validate_name(wanted["name"])
+        except ValueError as damaged:
+            raise MissingRequirement(
+                f"{desk} is damaged. The update agent writes it again on its next run."
+            ) from damaged
+        record = self.certificates / "ca.json"
+        try:
+            recorded = self.read(record)
+            if has_ca:
+                files = ("ca.crt", "ca.key")
+                if not (
+                    recorded
+                    and set(recorded) == {"name"}
+                    and all((self.certificates / file).is_file() for file in files)
+                ):
+                    raise ValueError("Incomplete CA")
+                self.validate_name(recorded["name"])
+        except ValueError as damaged:
+            raise MissingRequirement(
+                f"{record} is damaged, or the CA beside it is incomplete. Restore {self.certificates} from a backup. "
+                "To start over with a new CA instead, remove that folder: every device must then trust the new CA."
+            ) from damaged
+        return wanted, recorded
+
+    @staticmethod
+    def validate_name(name):
+        if name is not None and (not isinstance(name, str) or WireGuard.parse_hostname(name) != name):
+            raise ValueError("Invalid Desk Hostname")
+
+    def record_error(self, served: dict | None, error: str):
+        """Report what the entrance still serves, with the error, so Desk shows it."""
+        served = served or {**dict.fromkeys(ENTRANCE_FIELDS), "https": False}
+        Installer.write(self.state / "entrance.json", json.dumps({**served, "error": error}) + "\n", 0o600)
+
+    def keep_certificates(self, name: str | None, recorded: dict | None) -> dict:
         """Make the CA once per Desk Hostname, since its name constraint names it, and the entrance
         certificate when it is missing, older than the CA or near its end."""
         self.certificates.mkdir(mode=0o700, exist_ok=True)
@@ -1151,28 +1195,36 @@ class Entrance:
             "keyUsage=critical,digitalSignature",
             "extendedKeyUsage=serverAuth",
             signer=("-CA", str(self.certificates / "ca.crt"), "-CAkey", str(self.certificates / "ca.key")),
+            new_key=not (self.certificates / "desk.key").exists(),
         )
 
-    def make_key_pair(self, config: Path, stem: str, days: int, subject: str, *extensions: str, signer=()):
-        """Made beside the current pair and moved in after, so a failed run leaves that pair whole."""
-        key, certificate = self.certificates / f"{stem}.key.new", self.certificates / f"{stem}.crt.new"
-        command = ["req", "-x509", "-new", "-config", str(config), "-newkey", "ec", "-pkeyopt"]
-        command += ["ec_paramgen_curve:P-256", "-noenc", "-keyout", str(key)]
-        command += [
-            "-out",
-            str(certificate),
-            "-days",
-            str(days),
-            "-subj",
-            subject,
-            *signer,
-        ]
+    def make_key_pair(
+        self, config: Path, stem: str, days: int, subject: str, *extensions: str, signer=(), new_key=True
+    ):
+        """Made beside the current pair and moved in after. Without `new_key` it keeps the current key, so
+        only the certificate moves, and a failed run cannot leave a key that does not match it."""
+        key, certificate = self.certificates / f"{stem}.key", self.certificates / f"{stem}.crt"
+        command = ["req", "-x509", "-new", "-config", str(config)]
+        if new_key:
+            command += [
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:P-256",
+                "-noenc",
+                "-keyout",
+                f"{key}.new",
+            ]
+        else:
+            command += ["-key", str(key)]
+        command += ["-out", f"{certificate}.new", "-days", str(days), "-subj", subject, *signer]
         for extension in extensions:
             command += ["-addext", extension]
         self.openssl(*command)
-        key.chmod(0o600)
-        key.replace(key.with_suffix(""))
-        certificate.replace(certificate.with_suffix(""))
+        if new_key:
+            Path(f"{key}.new").chmod(0o600)
+            Path(f"{key}.new").replace(key)
+        Path(f"{certificate}.new").replace(certificate)
 
     def openssl(self, *arguments: str, check: bool = True) -> subprocess.CompletedProcess:
         return self.installer.wireguard.execute(OPENSSL, *arguments, check=check, timeout=60)
@@ -1194,17 +1246,14 @@ class Entrance:
         return {field: record.get(field) for field in ENTRANCE_FIELDS} if record else None
 
     @staticmethod
-    def read(path: Path) -> dict:
-        """{} when the file does not exist yet. A damaged file raises: a missing CA record would make a
-        new CA, which every device must trust again."""
+    def read(path: Path) -> dict | None:
+        """None when the file does not exist. ValueError when it is not a JSON object."""
         try:
             data = json.loads(path.read_text())
         except FileNotFoundError:
-            return {}
-        except (OSError, ValueError) as error:
-            raise MissingRequirement(f"Could not read {path}. Fix or remove it.") from error
+            return None
         if not isinstance(data, dict):
-            raise MissingRequirement(f"Could not read {path}. Fix or remove it.")
+            raise ValueError(f"{path} is not a JSON object")  # noqa: TRY004 - damaged, like invalid JSON
         return data
 
 

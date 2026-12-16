@@ -6,6 +6,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 import frappe
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from frappe.handler import run_doc_method
 from frappe.tests import IntegrationTestCase
 from frappe.utils import add_days, add_to_date, now_datetime, today
@@ -31,6 +34,26 @@ ROLES = {
     HUB: "VPN Host",
     SPOKE: "VPN Host",
 }
+
+
+def make_certificate(is_ca=True):
+    """A self-signed certificate in PEM, with its SHA-256 fingerprint."""
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "Corridor test CA")])
+    start = now_datetime()
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(private_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(start)
+        .not_valid_after(add_days(start, 1))
+        .add_extension(x509.BasicConstraints(ca=is_ca, path_length=None), critical=True)
+        .sign(private_key, hashes.SHA256())
+    )
+    pem = certificate.public_bytes(serialization.Encoding.PEM).decode()
+    return pem, certificate.fingerprint(hashes.SHA256()).hex()
 
 
 def key(byte):
@@ -92,6 +115,10 @@ class VPNRequests:
             agent=WireGuard.get_agent_digest(),
             **extra,
         )
+
+    def grant(self, server, user=ENGINEER, ports=""):
+        doc = {"doctype": "VPN Access", "server": server, "user": user, "ports": ports}
+        return self.act(MANAGER, lambda: frappe.get_doc(doc).insert())
 
     def new_server(self, label="atlas"):
         return self.act(MANAGER, lambda: frappe.get_doc({"doctype": "VPN Server", "label": label}).insert())
@@ -175,10 +202,6 @@ class VPNTestCase(VPNRequests, IntegrationTestCase):
     def revision():
         return frappe.db.get_single_value("VPN Network", "revision")
 
-    def grant(self, server, user=ENGINEER, ports=""):
-        doc = {"doctype": "VPN Access", "server": server, "user": user, "ports": ports}
-        return self.act(MANAGER, lambda: frappe.get_doc(doc).insert())
-
     def enrollment(self, name, actor=MANAGER):
         def load():
             doc = frappe.get_doc("VPN Server", name)
@@ -256,6 +279,10 @@ class TestVPNNetwork(VPNTestCase):
                 }
             ).insert(ignore_permissions=True)
 
+        def get_invitations():
+            return self.call(MANAGER, "VPN Network", "VPN Network", "get_invitations", http_method="GET")
+
+        start = get_invitations()["total"]
         with patch(mail):
             result = self.call(
                 MANAGER, "VPN Network", "VPN Network", "invite_engineers", emails=f"{sent}, {failed}"
@@ -263,9 +290,9 @@ class TestVPNNetwork(VPNTestCase):
         self.assertEqual(result["mail"], {})  # nothing queued: Frappe's own send is patched out
         queue(sent, "Sent")
         queue(failed, "Error", "Traceback (most recent call last):\nSMTPAuthenticationError: bad login")
-        listed = self.call(MANAGER, "VPN Network", "VPN Network", "get_invitations", http_method="GET")
+        listed = get_invitations()
         pending = {row["email"]: row for row in listed["invitations"]}
-        self.assertEqual(listed["total"], len(pending))
+        self.assertEqual(listed["total"], start + 2)
         self.assertEqual(pending[sent]["mail"], "Sent")
         self.assertEqual(
             (pending[failed]["mail"], pending[failed]["mail_error"]),
@@ -335,9 +362,7 @@ class TestVPNNetwork(VPNTestCase):
         def desk():
             return DeskEntrance(network())
 
-        der = b"corridor test ca"
-        ca = f"-----BEGIN CERTIFICATE-----\n{base64.b64encode(der).decode()}\n-----END CERTIFICATE-----\n"
-        fingerprint = hashlib.sha256(der).hexdigest()
+        ca, fingerprint = make_certificate()
 
         def entrance(https=True, name=None, days=60, error=None):
             expires = add_days(today(), days)
@@ -408,6 +433,14 @@ class TestVPNNetwork(VPNTestCase):
         self.assertIsNone(network().desk_certificate_error)
         self.assertEqual(str(network().desk_certificate_expires), add_days(today(), 60))
 
+    def test_the_hub_alone_reports_its_entrance_and_only_in_shape(self):
+        atlas = self.server(SPOKE, key(2), label="atlas")
+        ca, fingerprint = make_certificate()
+        leaf = make_certificate(is_ca=False)
+        # Passes a check of the PEM shape and the fingerprint alone.
+        der = b"corridor test ca"
+        pem = f"-----BEGIN CERTIFICATE-----\n{base64.b64encode(der).decode()}\n-----END CERTIFICATE-----\n"
+        not_a_certificate = (pem, hashlib.sha256(der).hexdigest())
         valid = {"https": True, "name": None, "expires": add_days(today(), 60), "error": None}
         valid.update(ca_certificate=ca, ca_fingerprint=fingerprint)
         for actor, name, value in (
@@ -420,6 +453,13 @@ class TestVPNNetwork(VPNTestCase):
             (HUB, self.hub.name, {**valid, "https": 1}),
             (HUB, self.hub.name, {**valid, "ca_fingerprint": "0" * 64}),
             (HUB, self.hub.name, {**valid, "ca_certificate": None}),
+            (HUB, self.hub.name, {**valid, "ca_certificate": leaf[0], "ca_fingerprint": leaf[1]}),
+            (
+                HUB,
+                self.hub.name,
+                {**valid, "ca_certificate": not_a_certificate[0], "ca_fingerprint": not_a_certificate[1]},
+            ),
+            (HUB, self.hub.name, {**valid, "ca_certificate": ca + ca}),
             (HUB, self.hub.name, {**valid, "ca_certificate": ca.replace("-----\n", "-----\n<b>", 1)}),
             (HUB, self.hub.name, {field: value for field, value in valid.items() if field != "error"}),
         ):
@@ -450,18 +490,20 @@ class TestVPNNetwork(VPNTestCase):
         device = self.device()
         atlas = self.server(SPOKE, key(2), label="atlas")
         now = int(time.time())
+        start = now - 300
 
         def report(seconds):
             self.report_hub(handshakes={key(3): seconds, key(2): 0})
             return frappe.db.get_value("VPN Device", device.name, "last_handshake")
 
-        first = report(now)
-        self.assertLess(abs((first - now_datetime()).total_seconds()), 5)
+        first = report(start)
+        self.assertLess(abs((first - add_to_date(now_datetime(), seconds=-300)).total_seconds()), 5)
         self.assertIsNone(frappe.db.get_value("VPN Server", atlas.name, "last_handshake"))
-        self.assertEqual(report(now + 30), first)
-        latest = report(now + 120)
+        self.assertEqual(report(start + 30), first)
+        latest = report(start + 120)
         self.assertGreater(latest, first)
-        self.assertEqual(report(now - 240), latest)  # an older report never moves it back
+        self.assertEqual(report(start - 240), latest)  # an older report never moves it back
+        self.assertEqual(report(now + 86400), latest)  # nor does a hub clock running ahead
         self.update("VPN Device", device.name, actor=ENGINEER, label="work laptop")
         self.assertEqual(frappe.db.get_value("VPN Device", device.name, "last_handshake"), latest)
         self.update("VPN Device", device.name, actor=ENGINEER, public_key=key(4))
@@ -687,9 +729,10 @@ class TestVPNNetwork(VPNTestCase):
         limit is refused; any other works, so a network over it can shrink."""
         atlas = self.server(SPOKE, key(2), label="atlas")
         device, spare = self.device(), self.device(key(4))
+        self.device(key(6))
         grant = self.grant(atlas.name)
         self.save_network(access_control=1)
-        self.assertEqual(len(self.hub_configuration()["access"]["rules"]), 2)
+        self.assertEqual(len(self.hub_configuration()["access"]["rules"]), 3)
         over_limit = patch("corridor.corridor.membership.MAX_ACCESS_RULES", 0)
         refused = "over the 0 it accepts"
         role = [{"role": ROLES[ENGINEER]}]
@@ -708,10 +751,14 @@ class TestVPNNetwork(VPNTestCase):
                 self.update("User", ENGINEER, actor="Administrator", roles=role)
         self.update("User", ENGINEER, actor="Administrator", roles=role)
         with over_limit:
+            self.delete("VPN Device", spare.name, actor=ENGINEER)
             self.save_network(access_control=0)
             with self.assertRaisesRegex(frappe.ValidationError, refused):
                 self.save_network(access_control=1)
-            self.delete("VPN Device", spare.name, actor=ENGINEER)
+        self.save_network(access_control=1)
+        with over_limit:
+            self.delete("VPN Access", grant.name)
+        self.assertEqual(self.hub_configuration()["access"]["rules"], [])
 
     def test_the_hub_offers_no_new_enrollment(self):
         atlas = self.server(SPOKE, key(2), label="atlas")

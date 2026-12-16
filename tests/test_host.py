@@ -399,7 +399,7 @@ class UpdateTests(unittest.TestCase):
         """systemd drops a wake that comes while the agent runs."""
         # Each run reads the wake file before, in its report, and after: it changed during the first.
         wakes = iter([1, 1, 2, 2, 2, 2])
-        with patch.object(Host, "get_wake_time", side_effect=lambda: next(wakes)):
+        with patch.object(Host, "get_wake_time_nanoseconds", side_effect=lambda: next(wakes)):
             self.update()
         self.assertEqual(self.applied.call_count, 2)
 
@@ -894,9 +894,11 @@ class InstallerTests(unittest.TestCase):
         before = self.certificate("desk.crt")
         self.serve(None, https=True)
         self.assertEqual(self.certificate("desk.crt"), before)
+        key = (self.root / "state" / "ca" / "desk.key").read_bytes()
         with patch.object(agent, "RENEW_DAYS", 91):
             renewed = self.serve(None, https=True)
         self.assertNotEqual(self.certificate("desk.crt"), before)
+        self.assertEqual((self.root / "state" / "ca" / "desk.key").read_bytes(), key)  # one file moves
         self.assertEqual(renewed["ca_fingerprint"], first["ca_fingerprint"])
 
     def test_a_certificate_failure_keeps_http(self):
@@ -910,58 +912,79 @@ class InstallerTests(unittest.TestCase):
 
     @unittest.skipUnless(OPENSSL, "needs openssl")
     def test_damaged_entrance_records_stop_it_keep_the_ca_and_reach_desk(self):
-        served = self.serve("desk.example.test")
-        ca = self.root / "state" / "ca"
-        for path in (ca / "ca.json", self.root / "state" / "desk.json"):
-            with self.subTest(path=path.name):
-                saved = path.read_text()
-                path.write_text('{"name": "desk.exa')
-                with self.assertRaises(agent.MissingRequirement):
-                    Entrance(self.hub_config(subnet="100.100.64.0/24"), self.root / "state").serve()
-                reported = Entrance.get_served(self.root / "state")
-                self.assertEqual(reported, {**served, "error": f"Could not read {path}. Fix or remove it."})
-                path.write_text(saved)
-        self.assertEqual(self.serve("desk.example.test")["ca_fingerprint"], served["ca_fingerprint"])
-        (self.root / "state" / "entrance.json").write_text("{")
-        self.assertIsNone(Entrance.get_served(self.root / "state"))  # the report still goes out
-        (ca / "ca.json").unlink()  # a missing record is a first run
+        served = self.serve("desk.example.test", https=True)
+        state = self.root / "state"
+        ca = state / "ca"
+        damage = {ca / "ca.json": ('{"name": "desk.exa', "{}", None), ca / "ca.key": (None,)}
+        damage[state / "desk.json"] = ('{"name": "desk.exa', '{"name": null}', "[]", None)
+        for path, contents in damage.items():
+            saved = path.read_text()
+            for text in contents:
+                with self.subTest(path=path.name, text=text):
+                    path.unlink() if text is None else path.write_text(text)
+                    with self.assertRaises(agent.MissingRequirement) as raised:
+                        Entrance(self.hub_config(subnet="100.100.64.0/24"), state).serve()
+                    self.assertEqual(Entrance.get_served(state), {**served, "error": str(raised.exception)})
+                    self.assertIn("listen 100.100.64.1:443", self.entrance.read_text())
+            path.write_text(saved)
+        self.assertEqual(
+            self.serve("desk.example.test", https=True)["ca_fingerprint"], served["ca_fingerprint"]
+        )
+        (state / "entrance.json").write_text("{")
+        self.assertIsNone(Entrance.get_served(state))  # the report still goes out
+        shutil.rmtree(ca)  # removing the whole CA starts over
         self.assertNotEqual(self.serve("desk.example.test")["ca_fingerprint"], served["ca_fingerprint"])
 
     @unittest.skipUnless(OPENSSL, "needs openssl")
-    def test_a_failed_renewal_keeps_the_working_pair(self):
-        self.serve(None, https=True)
+    def test_a_failed_renewal_keeps_serving_the_working_pair(self):
+        served = self.serve(None, https=True)
         ca = self.root / "state" / "ca"
         pair = (ca / "desk.key").read_bytes(), (ca / "desk.crt").read_bytes()
 
-        def key_then_failure(_, *command, **kwargs):
-            result = execute(_, *command, **kwargs)
-            if command[:2] == ("openssl", "req"):  # it wrote the key, then failed on the certificate
-                Path(command[command.index("-out") + 1]).unlink()
+        def failure(_, *command, **kwargs):
+            if command[:2] == ("openssl", "req"):
+                Path(command[command.index("-out") + 1]).write_text("partial")
                 raise subprocess.CalledProcessError(1, command, stderr="req: interrupted\n")
-            return result
+            return execute(_, *command, **kwargs)
 
         execute = WireGuard.execute
-        with patch.object(WireGuard, "execute", key_then_failure), patch.object(agent, "RENEW_DAYS", 91):
-            served = self.serve(None, https=True)
-        self.assertIn("interrupted", served["error"])
+        with (
+            patch.object(WireGuard, "execute", failure),
+            patch.object(agent, "RENEW_DAYS", 91),
+            self.assertRaises(subprocess.CalledProcessError),
+        ):
+            self.serve(None, https=True)
+        error = "Could not make the hub's certificate: req: interrupted"
+        self.assertEqual(Entrance.get_served(self.root / "state"), {**served, "error": error})
         self.assertEqual(((ca / "desk.key").read_bytes(), (ca / "desk.crt").read_bytes()), pair)
+        self.assertIn("listen 100.100.64.1:443", self.entrance.read_text())
 
+    @unittest.skipUnless(OPENSSL, "needs openssl")
     def test_the_entrance_reports_a_failed_nginx_reload(self):
+        """The first run reports the error alone. Later, nginx keeps serving what it served before."""
+
         def reload_fails(_, *command, **kwargs):
             if command[:2] == ("/usr/bin/systemctl", "reload"):
                 raise subprocess.CalledProcessError(1, command, stderr="Job for nginx.service failed.\n")
             return execute(_, *command, **kwargs)
 
         execute = WireGuard.execute
+        error = "Could not reload nginx: Job for nginx.service failed."
+        for https in (False, True):
+            with (
+                patch.object(WireGuard, "execute", reload_fails),
+                self.assertRaises(subprocess.CalledProcessError),
+            ):
+                self.serve(None, https=https)
+            self.assertEqual(Entrance.get_served(self.root / "state")["error"], error)
+            self.assertFalse(Entrance.get_served(self.root / "state")["https"])
+        served = self.serve(None, https=True)
         with (
             patch.object(WireGuard, "execute", reload_fails),
             self.assertRaises(subprocess.CalledProcessError),
         ):
             self.serve(None)
-        self.assertEqual(
-            Entrance.get_served(self.root / "state")["error"],
-            "Could not reload nginx: Job for nginx.service failed.",
-        )
+        self.assertEqual(Entrance.get_served(self.root / "state"), {**served, "error": error})
 
     def test_the_entrance_reports_an_nginx_rejection(self):
         self.nginx_test = 1

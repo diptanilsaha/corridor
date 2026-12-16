@@ -1,11 +1,11 @@
-import base64
-import hashlib
 import re
 from datetime import date
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 import frappe
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes
 from frappe import _
 from frappe.utils import cint, cstr, date_diff, formatdate, get_url, getdate, strip_html_tags
 
@@ -132,18 +132,19 @@ class DeskEntrance:
 
     @staticmethod
     def is_ca(certificate: str | None, fingerprint: str | None) -> bool:
-        """One PEM certificate and its SHA-256 fingerprint, or neither. Engineers check this fingerprint."""
+        """One PEM CA certificate and its SHA-256 fingerprint, or neither. Engineers check this fingerprint."""
         if certificate is None or fingerprint is None:
             return certificate is fingerprint
         if not isinstance(certificate, str) or not isinstance(fingerprint, str) or len(certificate) > 4096:
             return False
-        body = re.fullmatch(
-            r"-----BEGIN CERTIFICATE-----\n([A-Za-z0-9+/=\n]+)-----END CERTIFICATE-----\n", certificate
-        )
-        if not body:
+        # Exactly one block: the loader would ignore text around it.
+        if not re.fullmatch(
+            r"-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+-----END CERTIFICATE-----\n", certificate
+        ):
             return False
         try:
-            der = base64.b64decode(body[1], validate=False)
-        except ValueError:
+            ca = x509.load_pem_x509_certificate(certificate.encode())
+            constraints = ca.extensions.get_extension_for_class(x509.BasicConstraints).value
+        except (ValueError, x509.ExtensionNotFound):
             return False
-        return hashlib.sha256(der).hexdigest() == fingerprint
+        return constraints.ca and ca.fingerprint(hashes.SHA256()).hex() == fingerprint

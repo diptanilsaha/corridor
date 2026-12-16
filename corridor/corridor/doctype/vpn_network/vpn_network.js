@@ -66,11 +66,7 @@ class VPNNetworkForm {
 		const problem = step.key === "agent" && this.get_hub_problem(step);
 		const hints = {
 			subnet: __("Set Subnet below and save."),
-			hub: !step.server
-				? __("Create a VPN Server for the hub and run its enrollment command as root on the machine that runs this site.")
-				: step.endpoints?.length
-					? __("VPN Server {0} enrolled as the hub. Choose the public address that spokes and devices dial.", [step.server_label])
-					: __("VPN Server {0} enrolled as the hub, but found no public address of its own, as behind NAT. Use Set as Hub, then set Hub Endpoint below to its public address with port 51820, and save.", [step.server_label]),
+			hub: VPNNetworkForm.get_hub_hint(step),
 			agent: problem || __("Waiting for the hub's agent to report. Its first run follows enrollment within a minute."),
 			entrance: __("The hub's agent serves Desk at {0}. From a VPN Device, open it and sign in.", [step.url]),
 			vpn_only: __("Staff then reach Desk only over the VPN. Set VPN-Only Desk below and save."),
@@ -87,6 +83,14 @@ class VPNNetworkForm {
 			});
 		if (step.key === "agent") button(__("Open Hub"), () => frappe.set_route("Form", "VPN Server", step.server));
 		if (step.key === "entrance") button(__("Invite Engineer"), () => this.invite_engineer());
+	}
+
+	static get_hub_hint(step) {
+		if (!step.server)
+			return __("Create a VPN Server for the hub and run its enrollment command as root on the machine that runs this site.");
+		if (step.endpoints?.length)
+			return __("VPN Server {0} enrolled as the hub. Choose the public address that spokes and devices dial.", [step.server_label]);
+		return __("VPN Server {0} enrolled as the hub, but found no public address of its own, as behind NAT. Use Set as Hub, then set Hub Endpoint below to its public address with port 51820, and save.", [step.server_label]);
 	}
 
 	get_hub_problem(step) {
@@ -153,42 +157,33 @@ class VPNNetworkForm {
 					? __("{0} not accepted yet. The latest {1} are shown.", [total, invitations.length])
 					: __("{0} not accepted yet", [total]);
 			$(`<div class="mb-3 text-muted"></div>`).text(summary).appendTo(wrapper);
-			for (const invitation of invitations) {
-				const row = $(`<div class="d-flex align-items-center mb-2">
-					<div class="flex-grow-1"><div class="invite-email"></div><div class="invite-state small text-muted"></div></div>
-				</div>`).appendTo(wrapper);
-				row.find(".invite-email").text(invitation.email);
-				row.find(".invite-state").text(VPNNetworkForm.get_mail_state(invitation));
-				const button = (label, action) =>
-					$(`<button class="btn btn-xs btn-default ml-2"></button>`).text(label).on("click", action).appendTo(row);
-				button(__("Resend"), () =>
-					frappe
-						.xcall("run_doc_method", {
-							...NETWORK,
-							method: "resend_invitation",
-							args: JSON.stringify({ invitation: invitation.name }),
-						})
-						.then((message) => {
-							const state = `${invitation.email}: ${VPNNetworkForm.get_mail_state(message)}`;
-							frappe.show_alert({ message: frappe.utils.escape_html(state) });
-							this.render_invitations();
-						})
-				);
-				button(__("Cancel"), () =>
-					frappe.confirm(
-						__("Cancel the invitation to {0}? Frappe tells them by email.", [frappe.utils.escape_html(invitation.email)]),
-						() =>
-							frappe
-								.xcall("run_doc_method", {
-									...NETWORK,
-									method: "cancel_invitation",
-									args: JSON.stringify({ invitation: invitation.name }),
-								})
-								.then(() => this.render_invitations())
-					)
-				);
-			}
+			for (const invitation of invitations) this.add_invitation(wrapper, invitation);
 		});
+	}
+
+	add_invitation(wrapper, invitation) {
+		const row = $(`<div class="d-flex align-items-center mb-2">
+			<div class="flex-grow-1"><div class="invite-email"></div><div class="invite-state small text-muted"></div></div>
+		</div>`).appendTo(wrapper);
+		row.find(".invite-email").text(invitation.email);
+		row.find(".invite-state").text(VPNNetworkForm.get_mail_state(invitation));
+		const button = (label, action) =>
+			$(`<button class="btn btn-xs btn-default ml-2"></button>`).text(label).on("click", action).appendTo(row);
+		const call = (method) =>
+			frappe.xcall("run_doc_method", { ...NETWORK, method, args: JSON.stringify({ invitation: invitation.name }) });
+		button(__("Resend"), () =>
+			call("resend_invitation").then((message) => {
+				const state = `${invitation.email}: ${VPNNetworkForm.get_mail_state(message)}`;
+				frappe.show_alert({ message: frappe.utils.escape_html(state) });
+				this.render_invitations();
+			})
+		);
+		button(__("Cancel"), () =>
+			frappe.confirm(
+				__("Cancel the invitation to {0}? Frappe tells them by email.", [frappe.utils.escape_html(invitation.email)]),
+				() => call("cancel_invitation").then(() => this.render_invitations())
+			)
+		);
 	}
 
 	// Frappe keeps no link from an invitation to its email, so this is the latest email to the address.
