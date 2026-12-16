@@ -16,8 +16,9 @@ add_to_apps_screen = [
     }
 ]
 
-fixtures = [{"dt": "Role", "filters": [["name", "in", ["VPN Manager", "VPN Engineer", "VPN Host"]]]}]
-after_install = "corridor.corridor.doctype.vpn_network.vpn_network.after_install"
+fixtures = [
+    {"dt": "Role", "filters": [["name", "in", ["VPN Manager", "VPN Engineer", "VPN Host", "VPN Exempt"]]]}
+]
 user_invitation = {"allowed_roles": {"VPN Manager": ["VPN Engineer"]}}
 auth_hooks = ["corridor.corridor.request_check.check_request"]
 extend_bootinfo = "corridor.corridor.request_check.extend_bootinfo"

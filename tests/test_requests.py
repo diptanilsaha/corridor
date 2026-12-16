@@ -91,6 +91,7 @@ class MembershipTests(VPNRequests, unittest.TestCase):
                 "stale_minutes": 5,
                 "access_control": 0,
                 "vpn_only_desk": 0,
+                "vpn_only_log": 0,
                 "onboarding_minutes": 30,
                 "guest_requests": "Log",
                 "retired_addresses": None,
@@ -148,6 +149,17 @@ class MembershipTests(VPNRequests, unittest.TestCase):
             frappe.connect()
 
     @staticmethod
+    def set_exempt(user, exempt):
+        frappe.set_user("Administrator")
+        doc = frappe.get_doc("User", user)
+        if exempt:
+            doc.append_roles("VPN Exempt")
+        else:
+            doc.remove_roles("VPN Exempt")
+        doc.save()
+        frappe.db.commit()  # HTTP requests use other connections  # nosemgrep
+
+    @staticmethod
     def api_headers(user):
         frappe.set_user("Administrator")
         doc = frappe.get_doc("User", user)
@@ -202,6 +214,23 @@ class MembershipTests(VPNRequests, unittest.TestCase):
         with patch(clock, return_value=add_to_date(now_datetime(), minutes=31)):
             self.assertEqual(status(engineer, **public), 403)
             self.assertEqual(status(engineer, **vpn), 200)
+            self.set_exempt(ENGINEER, True)
+            self.assertEqual(status(engineer, **public), 200)
+
+        records = []
+        handler = logging.Handler()
+        handler.emit = records.append
+        logger = logging.getLogger(f"corridor.staff-{SITE}")
+        logger.addHandler(handler)
+        self.addCleanup(logger.removeHandler, handler)
+        self.save_network(vpn_only_log=1)
+        self.assertEqual(status(manager, **public), 200)
+        self.assertEqual(len(records), 1)
+        self.assertIn(MANAGER, records[0].getMessage())
+        self.assertEqual(status(manager, **vpn), 200)
+        self.assertEqual(len(records), 1)
+        self.save_network(vpn_only_log=0)
+        self.assertEqual(status(manager, **public), 403)
         self.save_network(vpn_only_desk=0)
         self.assertEqual(status(manager, **public), 200)
 
@@ -278,7 +307,9 @@ class MembershipTests(VPNRequests, unittest.TestCase):
         self.assertEqual(frappe.db.get_single_value("VPN Network", "vpn_only_desk"), 0)
         self.assertEqual(self.session_users(), {MANAGER, ENGINEER, HUB})
 
-        self.save_network(actor="Administrator", vpn_only_desk=1)
+        self.save_network(actor="Administrator", vpn_only_desk=1, vpn_only_log=1)
+        self.assertEqual(self.session_users(), {MANAGER, ENGINEER, HUB})
+        self.save_network(actor="Administrator", vpn_only_log=0)
         self.assertEqual(self.session_users(), {ENGINEER, HUB})
 
     def test_sessions_from_the_onboarding_window_end_with_it(self):
@@ -293,6 +324,17 @@ class MembershipTests(VPNRequests, unittest.TestCase):
         self.act("Administrator", end_sessions)
         self.assertEqual(self.session_ids(ENGINEER), {during, after})
         frappe.db.set_value("VPN Device", device.name, "creation", add_to_date(now_datetime(), minutes=-40))
+        frappe.db.commit()  # nosemgrep
+        self.set_exempt(ENGINEER, True)
+        self.act("Administrator", end_sessions)
+        self.assertEqual(self.session_ids(ENGINEER), {during, after})
+        self.set_exempt(ENGINEER, False)
+        # Saving the switch would sign staff out itself.
+        frappe.db.set_single_value("VPN Network", "vpn_only_log", 1)
+        frappe.db.commit()  # nosemgrep
+        self.act("Administrator", end_sessions)
+        self.assertEqual(self.session_ids(ENGINEER), {during, after})
+        frappe.db.set_single_value("VPN Network", "vpn_only_log", 0)
         frappe.db.commit()  # nosemgrep
         self.act("Administrator", end_sessions)
         self.assertEqual(self.session_ids(ENGINEER), {after})
@@ -532,15 +574,9 @@ class MembershipTests(VPNRequests, unittest.TestCase):
         self.assertEqual(location, "/desk/vpn-device")
         _, location, used = open_link(ENGINEER, "203.0.113.9")
         self.assertTrue(used)
-
-    def test_sign_in_is_email_link_only(self):
-        settings = frappe.get_single("System Settings")
-        self.assertTrue(settings.login_with_email_link and settings.disable_user_pass_login)
-        with self.http(use_cookies=False) as client:
-            with client.post("/api/method/login", json={"usr": "Administrator", "pwd": "admin"}) as response:
-                self.assertEqual(response.status_code, 401)
-            with client.get("/api/resource/VPN Device") as response:
-                self.assertEqual(response.status_code, 403)
+        self.save_network(vpn_only_log=1)
+        _, location, used = open_link(MANAGER, "203.0.113.9")
+        self.assertTrue(used)
 
     def guest(self, method, path, cookies=None, **options):
         records = []
@@ -565,7 +601,7 @@ class MembershipTests(VPNRequests, unittest.TestCase):
             ("GET", "/api/method/ping", {}, 200),
             ("GET", "/update-password", {}, 200),
             ("GET", "/website_script.js", {}, 200),
-            ("POST", "/api/method/login", {"json": {"usr": "Administrator", "pwd": "admin"}}, 401),
+            ("POST", "/api/method/login", {"json": {"usr": "Administrator", "pwd": "wrong"}}, 401),
             ("POST", "/", {"data": {"cmd": "frappe.www.login.send_login_link", "email": OTHER}}, 200),
             ("POST", "/api/method/frappe.www.login.send_login_link", {"data": {"email": OTHER}}, 200),
             ("GET", "/api/method/frappe.core.api.user_invitation.accept_invitation?key=bad", {}, 417),
@@ -617,6 +653,9 @@ class MembershipTests(VPNRequests, unittest.TestCase):
         self.assertEqual(self.guest("GET", realtime)[::2], (200, False))
         self.assertEqual(self.guest("GET", "/api/resource/User")[::2], (403, True))
         self.assertEqual(self.guest("GET", "/login")[::2], (200, False))
+        self.save_network(guest_requests="Off")
+        self.assertEqual(self.guest("GET", "/api/resource/User")[::2], (403, False))
+        self.assertEqual(self.guest("GET", "/api/v2/method/ping")[::2], (200, False))
 
     def test_polling_and_revocation_leave_consistent_snapshots(self):
         service = self.server(SPOKE, key(2))

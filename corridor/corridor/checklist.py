@@ -41,7 +41,11 @@ class SetupChecklist:
                 url=entrance.get_url(),
                 certificate_problem=entrance.get_certificate_problem(),
             ),
-            self.get_step("vpn_only", _("Turn on VPN-Only Desk"), bool(network.vpn_only_desk)),
+            self.get_step(
+                "vpn_only",
+                _("Turn on VPN-Only Desk"),
+                bool(network.vpn_only_desk and not network.vpn_only_log),
+            ),
             self.get_step("guests", _("Deny guest requests"), network.guest_requests == "Deny"),
         ]
 

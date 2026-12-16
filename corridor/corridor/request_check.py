@@ -77,6 +77,9 @@ class RequestCheck:
         if not self.is_vpn_required(user) or self.is_request_over_vpn:
             return
         request = frappe.request
+        if self.network.vpn_only_log:
+            self.log("staff", "%s %s %r from %s", user, request.method, path, frappe.local.request_ip)
+            return
         if request.method in ("GET", "HEAD") and not path.startswith("/api/"):
             abort(redirect("/use-vpn?" + urlencode({"redirect-to": request.full_path.rstrip("?")})))
         raise frappe.PermissionError(_("Use the VPN to reach this site"))
@@ -99,6 +102,8 @@ class RequestCheck:
         return path in GUEST_PATHS or (path.startswith(GUEST_PATH_PREFIXES) and ".." not in path)
 
     def check_guest(self):
+        if self.network.guest_requests == "Off":
+            return
         if len(frappe.get_request_header("Authorization", "").split(" ")) == 2:
             return  # Frappe refuses a token that did not sign in, right after the auth hooks
         request = frappe.request
@@ -107,16 +112,25 @@ class RequestCheck:
             return
         # The realtime server checks every socket, guests' too: logging those would hide the rest.
         if request.path not in REALTIME_PATHS:
-            log = frappe.logger("corridor.guest")
-            log.setLevel(logging.INFO)  # Frappe keeps only errors outside developer mode
-            log.info(
-                "%s %s %r from %s", self.network.guest_requests, request.method, path, frappe.local.request_ip
+            self.log(
+                "guest",
+                "%s %s %r from %s",
+                self.network.guest_requests,
+                request.method,
+                path,
+                frappe.local.request_ip,
             )
         if self.network.guest_requests != "Deny":
             return
         if request.method in ("GET", "HEAD") and not path.startswith("/api/"):
             abort(redirect("/login?" + urlencode({"redirect-to": request.full_path.rstrip("?")})))
         raise frappe.PermissionError
+
+    @staticmethod
+    def log(name: str, message: str, *args):
+        log = frappe.logger(f"corridor.{name}")
+        log.setLevel(logging.INFO)  # Frappe keeps only errors outside developer mode
+        log.info(message, *args)
 
     def login_via_key(self, key: str):
         """Send VPN-only staff to the VPN Desk entrance before the one-time key is used, so their
@@ -127,6 +141,7 @@ class RequestCheck:
         path = self.get_local_path(frappe.form_dict.get("redirect-to"))
         desk_url = (
             user
+            and not self.network.vpn_only_log
             and self.is_vpn_required(user)
             and not self.is_request_over_vpn
             and DeskEntrance(self.network).get_url()
@@ -147,7 +162,7 @@ class RequestCheck:
         a one-time key once one of their devices is connected. The public session ends, so the key carries
         the sign-in. None keeps them on the page."""
         user = frappe.session.user
-        if not self.is_vpn_required(user) or self.is_request_over_vpn:
+        if self.network.vpn_only_log or not self.is_vpn_required(user) or self.is_request_over_vpn:
             return path
         desk_url = DeskEntrance(self.network).get_url()
         if not desk_url or not (connected or self.is_connected(user)):
@@ -182,14 +197,18 @@ class RequestCheck:
 
     def is_vpn_required(self, user: str) -> bool:
         """Whether VPN-Only Desk limits this user. Engineers are exempt until their first device is
-        older than the onboarding window."""
+        older than the onboarding window. VPN Exempt is for service users that call the site from elsewhere."""
         if (
             not self.network.vpn_only_desk
             or frappe.get_cached_value("User", user, "user_type") != "System User"
         ):
             return False
+        if user == "Administrator":  # who holds every role
+            return True
         roles = frappe.get_roles(user)
-        if user == "Administrator" or "VPN Manager" in roles or "VPN Engineer" not in roles:
+        if "VPN Exempt" in roles:
+            return False
+        if "VPN Manager" in roles or "VPN Engineer" not in roles:
             return True
         first = frappe.get_all(
             "VPN Device", {"owner": user}, pluck="creation", order_by="creation asc", limit=1
@@ -213,16 +232,24 @@ class RequestCheck:
         still accept that session after it. A session started after the window came over the VPN."""
         from frappe.sessions import delete_session
 
-        if not self.network.vpn_only_desk:
+        if not self.network.vpn_only_desk or self.network.vpn_only_log:
             return
         device, sessions, users = DocType("VPN Device"), DocType("Sessions"), DocType("User")
-        # Past the window, VPN-Only Desk holds every System User, so no per-user check is needed.
+        roles = DocType("Has Role")
+        exempt = (
+            frappe.qb.from_(roles)
+            .select(roles.parent)
+            .where(roles.parenttype == "User")
+            .where(roles.role == "VPN Exempt")
+        )
+        # Past the window, VPN-Only Desk holds every System User not exempt, so no per-user check is needed.
         firsts = (
             frappe.qb.from_(device)
             .join(users)
             .on(users.name == device.owner)
             .select(device.owner, Min(device.creation))
             .where(users.user_type == "System User")
+            .where(device.owner.notin(exempt))
             .where(device.owner.isin(frappe.qb.from_(sessions).select(sessions.user).distinct()))
             .groupby(device.owner)
         )

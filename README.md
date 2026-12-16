@@ -44,8 +44,8 @@ With **Access Control** on, the hub holds up to 1,000 rules, and each grant adds
 
 ## Install
 
-1. Create a dedicated site with this app, using Pilot and Python 3.14+.
-2. Set up an outgoing Email Account. The app turns on email link sign-in and turns off password sign-in for every user.
+1. Install this app on a site of its own or on an existing one, using Pilot and Python 3.14+.
+2. Set up an outgoing Email Account. On a site of its own, turn on **Login with email link** and turn off password sign-in in System Settings. The app leaves them alone, so it can share a site.
 3. Sign in as Administrator with Pilot's login, finish the setup wizard, and create users with **VPN Manager**. Keep signup off.
 4. Follow the setup checklist on VPN Network and the [host guide](deploy/README.md).
 

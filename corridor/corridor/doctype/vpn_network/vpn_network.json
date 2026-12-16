@@ -16,6 +16,7 @@
     "stale_minutes",
     "access_control",
     "vpn_only_desk",
+    "vpn_only_log",
     "onboarding_minutes",
     "guest_requests",
     "send_telemetry",
@@ -100,6 +101,13 @@
       "description": "Staff reach this site only through the VPN Desk entrance: the Desk Hostname or the hub's VPN address. See VPN-only Desk in the host guide."
     },
     {
+      "fieldname": "vpn_only_log",
+      "label": "Log Only",
+      "fieldtype": "Check",
+      "depends_on": "vpn_only_desk",
+      "description": "Staff outside the VPN keep their access. Each request VPN-Only Desk would refuse is written to logs/corridor.staff.log."
+    },
+    {
       "fieldname": "onboarding_minutes",
       "label": "Onboarding Window (Minutes)",
       "fieldtype": "Int",
@@ -112,7 +120,7 @@
       "fieldname": "guest_requests",
       "label": "Guest Requests",
       "fieldtype": "Select",
-      "options": "Log\nDeny",
+      "options": "Off\nLog\nDeny",
       "default": "Log",
       "description": "Requests from visitors who are not signed in, outside sign-in. See Guest requests in the host guide."
     },

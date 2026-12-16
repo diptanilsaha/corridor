@@ -16,5 +16,11 @@
   "doctype": "Role",
   "name": "VPN Host",
   "role_name": "VPN Host"
+ },
+ {
+  "desk_access": 0,
+  "doctype": "Role",
+  "name": "VPN Exempt",
+  "role_name": "VPN Exempt"
  }
 ]

@@ -164,6 +164,7 @@ class VPNTestCase(VPNRequests, IntegrationTestCase):
                 "stale_minutes": 5,
                 "access_control": 0,
                 "vpn_only_desk": 0,
+                "vpn_only_log": 0,
                 "onboarding_minutes": 30,
                 "https_entrance": 0,
                 "desk_hostname": None,
@@ -364,6 +365,10 @@ class TestVPNNetwork(VPNTestCase):
         self.assertTrue(ready["subnet"]["done"] and ready["hub"]["done"])
         self.assertFalse(ready["agent"]["done"] or ready["entrance"]["done"] or ready["guests"]["done"])
         self.assertEqual(ready["entrance"]["url"], f"http://{self.hub.address}")
+        frappe.db.set_single_value("VPN Network", {"vpn_only_desk": 1, "vpn_only_log": 1})
+        self.assertFalse(steps()["vpn_only"]["done"])
+        frappe.db.set_single_value("VPN Network", "vpn_only_log", 0)
+        self.assertTrue(steps()["vpn_only"]["done"])
 
         frappe.db.set_value("VPN Server", self.hub.name, {"status": "Pending", "reported_at": now_datetime()})
         self.assertTrue(steps()["agent"]["done"])

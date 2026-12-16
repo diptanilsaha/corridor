@@ -42,7 +42,7 @@ class VPNNetwork(Document):
         desk_hostname: DF.Data | None
         desk_https: DF.Check
         desk_served_name: DF.Data | None
-        guest_requests: DF.Literal["Log", "Deny"]
+        guest_requests: DF.Literal["Off", "Log", "Deny"]
         hub: DF.Link | None
         hub_digest: DF.Data | None
         hub_endpoint: DF.Data | None
@@ -55,6 +55,7 @@ class VPNNetwork(Document):
         subnet: DF.Data | None
         telemetry: DF.Literal["Pilot", "Site Config"]
         vpn_only_desk: DF.Check
+        vpn_only_log: DF.Check
     # end: auto-generated types
 
     @staticmethod
@@ -110,7 +111,8 @@ class VPNNetwork(Document):
             self.refresh_statuses(
                 adds_rules=self.has_value_changed("access_control") or self.has_value_changed("hub")
             )
-        if self.has_value_changed("vpn_only_desk") and self.vpn_only_desk:
+        enforced = self.vpn_only_desk and not self.vpn_only_log
+        if enforced and (self.has_value_changed("vpn_only_desk") or self.has_value_changed("vpn_only_log")):
             # Frappe commits after each deleted session, which would end this save's transaction early.
             frappe.db.after_commit.add(RequestCheck(self).clear_staff_sessions)
 
@@ -401,8 +403,3 @@ def refresh_statuses():
 def on_user_change(user, method=None):
     if VPNNetwork.is_membership_change(user, method):
         VPNNetwork.load_locked().on_user_change(user, method)
-
-
-def after_install():
-    """Sign in with an email link only; Administrator gets in with `bench browse`."""
-    frappe.db.set_single_value("System Settings", {"login_with_email_link": 1, "disable_user_pass_login": 1})
