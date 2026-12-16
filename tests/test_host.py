@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 
 import corridor.host as agent
 from corridor.host import (
+    IP,
     MAX_ACCESS_RULES,
     NFT,
     PEERS_PER_SET,
@@ -69,6 +70,10 @@ SNAPSHOT = {
     ],
     "access": {"restricted": False, "services": ["100.100.64.2"], "rules": []},
 }
+ROUTED = dict(
+    SNAPSHOT,
+    peers=[dict(SNAPSHOT["peers"][0], allowed_ips="100.100.64.2/32,203.0.113.10/32,203.0.113.11/32")],
+)
 ACCESS = {
     "restricted": True,
     "services": ["100.100.64.2"],
@@ -98,6 +103,13 @@ class UpdateTests(unittest.TestCase):
             lambda d: d["peers"].append(deepcopy(d["peers"][0])),
             lambda d: d["peers"][0].update(public_key=key(0)),
             lambda d: d["peers"][0].update(allowed_ips="100.100.64.0/24"),
+            lambda d: d["peers"][0].update(allowed_ips=None),
+            lambda d: d["peers"][0].update(allowed_ips="100.100.64.2/32,127.0.0.1/32"),
+            lambda d: d["peers"][0].update(allowed_ips="100.100.64.2/32,100.100.64.9/32"),
+            lambda d: d["peers"][0].update(allowed_ips="100.100.64.2/32,203.0.113.0/24"),
+            lambda d: d["peers"][0].update(allowed_ips="100.100.64.2/32,203.0.113.10"),
+            lambda d: d["peers"][0].update(allowed_ips="100.100.64.2/32, 203.0.113.10/32"),
+            lambda d: d["peers"][0].update(allowed_ips="100.100.64.2/32,203.0.113.10/32,203.0.113.10/32"),
             lambda d: d.update(access=None),
             lambda d: d.update(access={"restricted": False, "services": [], "rules": [], "extra": 1}),
             lambda d: d.update(access={"restricted": 0, "services": [], "rules": []}),
@@ -113,6 +125,7 @@ class UpdateTests(unittest.TestCase):
             lambda d: d.update(https_entrance=1),
         ]
         self.host.validate(SNAPSHOT)
+        self.host.validate(ROUTED)
         self.host.validate(dict(SNAPSHOT, access=ACCESS))
         self.host.validate(dict(SNAPSHOT, desk_hostname="desk.example.test", https_entrance=True))
         for mutate in mutations:
@@ -167,15 +180,27 @@ class UpdateTests(unittest.TestCase):
         self.applied.assert_not_called()
         self.reported.assert_not_called()
 
-    def apply(self, *rows, host=None, snapshot=SNAPSHOT):
+    def apply(self, *rows, host=None, snapshot=SNAPSHOT, shown=None):
+        """`shown` maps an `ip` subcommand, such as "rule" or "route", to what it lists."""
         columns = ["\n".join(f"{row[0]}\t{row[i]}" for row in rows) for i in (1, 2, 3)]
+
+        def execute(*command, **kwargs):
+            listed = (shown or {}).get(command[2], "") if command[0] == IP else ""
+            missing = listed is None
+            return SimpleNamespace(
+                stdout="" if missing else listed,
+                stderr="Error: ipv4: FIB table does not exist." if missing else "",
+                returncode=2 if missing else 0,
+            )
+
         with (
             patch.object(WireGuard, "show", side_effect=[(host or self.host).public_key, *columns]),
             patch.object(WireGuard, "set_peers") as set_peers,
-            patch.object(WireGuard, "execute") as execute,
+            patch.object(WireGuard, "execute", side_effect=execute) as execute,
         ):
             (host or self.host).apply(snapshot)
         self.nft = [call.kwargs["input"] for call in execute.call_args_list if call.args[0] == NFT]
+        self.ip = [call.args[2:] for call in execute.call_args_list if call.args[0] == IP]
         return [change for call in set_peers.call_args_list for change in call.args[0]]
 
     def test_port_lists_are_merged_and_bounded(self):
@@ -196,7 +221,11 @@ class UpdateTests(unittest.TestCase):
         )
         self.apply()
         (script,) = self.nft
-        self.assertTrue(script.startswith("table inet corridor_access\ndelete table inet corridor_access\n"))
+        self.assertTrue(
+            script.startswith(
+                "flush set inet corridor routed\ntable inet corridor_access\ndelete table inet corridor_access\n"
+            )
+        )
         for line in (*common, servers, replies):
             self.assertIn(line, script)
         self.apply(snapshot=dict(SNAPSHOT, access=ACCESS))
@@ -219,6 +248,48 @@ class UpdateTests(unittest.TestCase):
             snapshot=dict(SNAPSHOT, topology="spoke", peers=[dict(hub, allowed_ips="100.100.64.0/24")]),
         )
         self.assertEqual(self.nft, [])
+
+    def test_the_hub_routes_servers_public_addresses_from_the_tunnel(self):
+        rule = ("rule", "add", "iif", "cor0", "lookup", "51820", "priority", "32700")
+        stale = "198.51.100.9 dev cor0 scope link \n203.0.113.10 dev cor0 scope link \n"
+        self.apply(snapshot=ROUTED, shown={"route": stale})
+        self.assertEqual(
+            self.ip,
+            [
+                ("rule", "show"),
+                rule,
+                ("route", "show", "table", "51820"),
+                ("route", "del", "198.51.100.9", "table", "51820"),
+                ("route", "add", "203.0.113.11", "dev", "cor0", "table", "51820"),
+            ],
+        )
+        (script,) = self.nft
+        self.assertTrue(
+            script.startswith(
+                "flush set inet corridor routed\nadd element inet corridor routed { 203.0.113.10, 203.0.113.11 }\n"
+            )
+        )
+        link = 'iifname "cor0" oifname "cor0"'
+        targets = "{ 100.100.64.2, 203.0.113.10, 203.0.113.11 }"
+        self.assertIn(f"{link} ip daddr {targets} accept", script)
+        self.assertIn(f"{link} ip saddr {targets} ct state established,related accept", script)
+        self.assertIn(f"{link} ip saddr {{ 100.100.64.2 }} ip daddr {{ 100.100.64.2 }} accept", script)
+
+        self.apply(
+            snapshot=dict(ROUTED, access=ACCESS),
+            shown={"rule": "32700:\tfrom all iif cor0 lookup 51820", "route": None},
+        )
+        self.assertNotIn(rule, self.ip)
+        self.assertIn(("route", "add", "203.0.113.10", "dev", "cor0", "table", "51820"), self.ip)
+        (script,) = self.nft
+        self.assertIn(
+            f"ip saddr 100.100.64.3 ip daddr {targets} tcp dport {{ 22, 8000-8005 }} accept", script
+        )
+        self.assertIn(f"ip saddr {targets} ip daddr 100.100.64.3 ct state established tcp sport", script)
+
+        # wg lists allowed IPs in its own order.
+        live = (key(2), "203.0.113.11/32 100.100.64.2/32 203.0.113.10/32", "(none)", "off")
+        self.assertEqual(self.apply(live, snapshot=ROUTED), [])
 
     def test_handshakes_are_read_per_peer(self):
         with patch.object(WireGuard, "show", return_value=f"{key(2)}\t1700000000\n{key(3)}\t0") as show:

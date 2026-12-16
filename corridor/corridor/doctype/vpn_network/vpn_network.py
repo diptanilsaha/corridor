@@ -1,6 +1,7 @@
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import frappe
 from frappe import _
@@ -124,10 +125,30 @@ class VPNNetwork(Document):
         if not self.subnet or not self.hub_endpoint:
             frappe.throw(_("The hub requires a subnet and a UDP endpoint"))
         hub = frappe.db.get_value(
-            "VPN Server", self.hub, ["user", "enabled", "public_key"], as_dict=True, for_update=True
+            "VPN Server",
+            self.hub,
+            ["user", "enabled", "public_key", "routed_addresses"],
+            as_dict=True,
+            for_update=True,
         )
         if not hub or not hub.enabled or not hub.public_key or not self.is_eligible(hub.user, "VPN Server"):
             frappe.throw(_("The hub must be an enabled server with a key, whose user has the VPN Host role"))
+        if hub.routed_addresses:
+            frappe.throw(_("The hub cannot have routed addresses"))
+        # A device routes these into its tunnel, so routing the hub's endpoint would loop it.
+        if self.get_hub_endpoint_host() in self.get_routed_addresses():
+            frappe.throw(_("A server routes the hub endpoint's address through the VPN"))
+
+    def get_hub_endpoint_host(self) -> str | None:
+        return urlsplit(f"//{self.hub_endpoint}").hostname if self.hub_endpoint else None
+
+    @staticmethod
+    def get_routed_addresses(**filters) -> list[str]:
+        filters["routed_addresses"] = ("is", "set")
+        query = frappe.qb.get_query(
+            "VPN Server", fields=["routed_addresses"], filters=filters, for_update=True
+        )
+        return [address for value in query.run(pluck=True) for address in value.split()]
 
     def advance_revision(self, adds_rules: bool = False) -> int:
         """`adds_rules` when the change can add access rules, such as a new member or grant."""

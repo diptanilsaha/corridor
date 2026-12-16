@@ -37,6 +37,8 @@ WG, NFT, SYSTEMCTL, PYTHON = "/usr/bin/wg", "/usr/sbin/nft", "/usr/bin/systemctl
 IP, SYSCTL, NGINX, APT_GET = "/usr/sbin/ip", "/usr/sbin/sysctl", "/usr/sbin/nginx", "/usr/bin/apt-get"
 OPENSSL, PING = "/usr/bin/openssl", "/usr/bin/ping"
 HUB_PORT = 51820
+# The rule must come before the main table's, at 32766.
+ROUTE_TABLE, ROUTE_PRIORITY = "51820", "32700"
 MAX_PEERS = 10000
 # Each access rule is up to 7 nft rules in one chain. Loading the chain slows with its square, and every
 # forwarded packet walks it: 1,000 rules took about 2.5 s to load and added about 2 ms per round trip.
@@ -160,6 +162,10 @@ HUB_SYSCTL = (
 HUB_FIREWALL = Template("""table inet corridor
 delete table inet corridor
 table inet corridor {
+    set routed {
+        type ipv4_addr
+    }
+
     chain input {
         type filter hook input priority 0; policy accept;
         iifname "$interface" ct state established,related accept
@@ -171,6 +177,8 @@ table inet corridor {
     chain forward {
         type filter hook forward priority 0; policy accept;
         iifname "$interface" oifname "$interface" ip saddr $subnet ip daddr $subnet accept
+        iifname "$interface" oifname "$interface" ip saddr $subnet ip daddr @routed accept
+        iifname "$interface" oifname "$interface" ip saddr @routed ip daddr $subnet accept
         iifname "$interface" counter drop
         oifname "$interface" counter drop
     }
@@ -345,6 +353,17 @@ class WireGuard:
         address = ipaddress.IPv4Address(value)
         if address not in subnet or address in (subnet.network_address, subnet.broadcast_address):
             raise ValueError("Address outside the usable subnet")
+        return address
+
+    @staticmethod
+    def parse_routed_address(value) -> ipaddress.IPv4Address:
+        """A server's own address that devices reach through the hub."""
+        if not isinstance(value, str):
+            raise TypeError("Expected an IPv4 address")
+        address = ipaddress.IPv4Address(value)
+        special = address.is_loopback or address.is_multicast or address.is_link_local or address.is_reserved
+        if address in VPN_RANGE or address.is_unspecified or special:
+            raise ValueError(f"{address} cannot be routed through the VPN")
         return address
 
     @staticmethod
@@ -629,7 +648,7 @@ class Host:
             raise ValueError("Invalid peer list")
         if snapshot["topology"] == "spoke" and len(peers) > 1:
             raise ValueError("A spoke may connect only to the pinned hub")
-        keys, addresses = {self.public_key}, {self.address}
+        keys, addresses, routed = {self.public_key}, {self.address}, set()
         for peer in peers:
             if set(peer) != PEER_FIELDS:
                 raise ValueError("Unexpected peer fields")
@@ -640,8 +659,17 @@ class Host:
             keys.add(key)
             addresses.add(address)
             if snapshot["topology"] == "hub":
-                if peer["allowed_ips"] != f"{address}/32" or peer["endpoint"] is not None:
+                own, *extra = (
+                    peer["allowed_ips"].split(",") if isinstance(peer["allowed_ips"], str) else [None]
+                )
+                if own != f"{address}/32" or peer["endpoint"] is not None:
                     raise ValueError("Hub peers require individual addresses and learned endpoints")
+                for entry in extra:
+                    host, _, prefix = entry.partition("/")
+                    target = WireGuard.parse_routed_address(host)
+                    if prefix != "32" or str(target) != host or target in routed:
+                        raise ValueError("Invalid routed address")
+                    routed.add(target)
             else:
                 if key != self.config.get("hub_public_key") or peer["allowed_ips"] != str(self.subnet):
                     raise ValueError("Only the pinned hub may route the subnet")
@@ -709,9 +737,10 @@ class Host:
         for peer in snapshot["peers"]:
             key, endpoint = peer["public_key"], peer["endpoint"]
             current = live.get(key)
-            # Hub peers have learned endpoints, so only a pinned endpoint is compared.
-            if current and current == (
-                peer["allowed_ips"],
+            # Hub peers have learned endpoints, so only a pinned endpoint is compared. wg lists allowed
+            # IPs in its own order.
+            if current and (set(current[0].split()), *current[1:]) == (
+                set(peer["allowed_ips"].split(",")),
                 endpoint or current[1],
                 "25" if endpoint else "off",
             ):
@@ -727,24 +756,54 @@ class Host:
             changes.append((key, *arguments))
         self.wireguard.set_peers(changes)
         if snapshot["topology"] == "hub":
-            self.apply_access(snapshot["access"])
+            routed = {
+                peer["address"]: [entry.removesuffix("/32") for entry in peer["allowed_ips"].split(",")[1:]]
+                for peer in snapshot["peers"]
+            }
+            self.apply_routes([address for addresses in routed.values() for address in addresses])
+            self.apply_access(snapshot["access"], routed)
 
-    def apply_access(self, access: dict):
+    def apply_routes(self, routed: list[str]):
+        """Only packets from the tunnel use this table, so the hub's own traffic, WireGuard's included,
+        keeps its usual routes."""
+        interface, ip = self.wireguard.interface, (IP, "-4")
+        rule = ("iif", interface, "lookup", ROUTE_TABLE)
+        if " ".join(rule) not in self.wireguard.execute(*ip, "rule", "show").stdout:
+            self.wireguard.execute(*ip, "rule", "add", *rule, "priority", ROUTE_PRIORITY)
+        # Until its first route, the table does not exist and listing it fails.
+        shown = self.wireguard.execute(*ip, "route", "show", "table", ROUTE_TABLE, check=False)
+        if shown.returncode and "does not exist" not in shown.stderr:
+            raise ValueError("Could not list routed addresses")
+        live = {line.split()[0] for line in shown.stdout.splitlines()}
+        for address in sorted(live - set(routed)):
+            self.wireguard.execute(*ip, "route", "del", address, "table", ROUTE_TABLE)
+        for address in sorted(set(routed) - live):
+            self.wireguard.execute(*ip, "route", "add", address, "dev", interface, "table", ROUTE_TABLE)
+
+    def apply_access(self, access: dict, routed: dict[str, list[str]]):
         """Replace the hub's member-to-member rules in one nft transaction. Servers reach each other,
-        devices reach servers (only granted ones when restricted), and nothing opens a device.
-        When restricted, each grant also has a rule for the server's replies, so removing the grant
-        cuts its open connections in both directions."""
+        devices reach servers and their routed addresses (only granted ones when restricted), and nothing
+        opens a device. When restricted, each grant also has a rule for the server's replies, so removing
+        the grant cuts its open connections in both directions."""
         link = f'iifname "{self.wireguard.interface}" oifname "{self.wireguard.interface}"'
         rules = []
         if access["services"]:
             services = f"{{ {', '.join(access['services'])} }}"
             rules.append(f"{link} ip saddr {services} ip daddr {services} accept")
             if not access["restricted"]:
-                rules.append(f"{link} ip saddr {services} ct state established,related accept")
-                rules.append(f"{link} ip daddr {services} accept")
+                targets = [
+                    target for service in access["services"] for target in (service, *routed.get(service, ()))
+                ]
+                targets = f"{{ {', '.join(targets)} }}"
+                rules.append(f"{link} ip saddr {targets} ct state established,related accept")
+                rules.append(f"{link} ip daddr {targets} accept")
         for rule in access["rules"]:
-            match = f"{link} ip saddr {rule['source']} ip daddr {rule['destination']}"
-            reply = f"{link} ip saddr {rule['destination']} ip daddr {rule['source']} ct state"
+            extra = routed.get(rule["destination"])
+            destination = (
+                f"{{ {', '.join((rule['destination'], *extra))} }}" if extra else rule["destination"]
+            )
+            match = f"{link} ip saddr {rule['source']} ip daddr {destination}"
+            reply = f"{link} ip saddr {destination} ip daddr {rule['source']} ct state"
             if rule["ports"]:
                 ports = rule["ports"].replace(",", ", ")
                 rules += [
@@ -761,11 +820,14 @@ class Host:
                 rules += [f"{match} accept", f"{reply} established,related accept"]
         rules.append(f"{link} counter drop")
         body = "".join(f"\t\t{rule}\n" for rule in rules)
+        addresses = [address for targets in routed.values() for address in targets]
+        elements = f"add element inet corridor routed {{ {', '.join(addresses)} }}\n" if addresses else ""
         self.wireguard.execute(
             NFT,
             "-f",
             "-",
-            input=f"table {ACCESS_TABLE}\ndelete table {ACCESS_TABLE}\n"
+            input=f"flush set inet corridor routed\n{elements}"
+            f"table {ACCESS_TABLE}\ndelete table {ACCESS_TABLE}\n"
             f"table {ACCESS_TABLE} {{\n\tchain forward {{\n"
             f"\t\ttype filter hook forward priority 10; policy accept;\n{body}\t}}\n}}\n",
         )

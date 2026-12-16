@@ -10,6 +10,7 @@
     "public_key",
     "address",
     "enabled",
+    "routed_addresses",
     "enroll_before",
     "status",
     "last_handshake",
@@ -61,6 +62,12 @@
       "fieldtype": "Check",
       "default": "1",
       "in_list_view": 1
+    },
+    {
+      "fieldname": "routed_addresses",
+      "label": "Routed Addresses",
+      "fieldtype": "Small Text",
+      "description": "Public IPv4 addresses on this server, one per line, that devices reach through the VPN. See Routed addresses in the host guide."
     },
     {
       "fieldname": "enroll_before",

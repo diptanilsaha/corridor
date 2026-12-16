@@ -91,11 +91,17 @@ class Membership:
         if member.name not in self.members:
             peers = []
         elif is_hub:
-            peers = [
-                entry(peer, None, f"{peer.address}/32")
-                for name, peer in self.members.items()
-                if name != hub.name
-            ]
+            peers = []
+            for name, peer in self.members.items():
+                if name != hub.name:
+                    # Devices reach a server's routed addresses through it.
+                    routed = (peer.get("routed_addresses") or "").split()
+                    allowed = ",".join(f"{address}/32" for address in (peer.address, *routed))
+                    peers.append(entry(peer, None, allowed))
+        elif member.doctype == "VPN Device":
+            active = network.get_routed_addresses(enabled=1, public_key=("is", "set"))
+            routed = [f"{address}/32" for address in active]
+            peers = [entry(hub, network.hub_endpoint, ",".join([network.subnet, *routed]))]
         else:
             peers = [entry(hub, network.hub_endpoint, network.subnet)]
         snapshot = {

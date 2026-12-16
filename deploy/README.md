@@ -65,6 +65,14 @@ Keep `/var/lib/corridor` on every host. Its revision watermark rejects stale dat
 
 Agent errors name the failed stage, and a detail only when it holds no secrets. Read them with `journalctl -u corridor-update`, then check that stage on the host.
 
+## Routed addresses
+
+Some sites on a server resolve to its public address, such as sites behind a regional proxy. For devices to reach them through the VPN, so the server sees their VPN address, list those public IPv4 addresses in **Routed Addresses** on its VPN Server. Each must be on the server's own interface, not behind NAT, and cannot be the hub's endpoint or the hub's own.
+
+The hub sends device traffic for these addresses to the server, and **Access Control** treats them as the server's. The hub's own traffic and other servers' traffic keep their usual routes. Upgrade the hub's agent first, as an older one refuses the change.
+
+Devices pick up a change with **New Configuration**. While its VPN is up, a device reaches these addresses only through the VPN, so it loses them while the server is down or disabled. Only IPv4 is routed: a site that also has an IPv6 address may be reached around the VPN.
+
 ## VPN-only Desk
 
 With **VPN-Only Desk** on, staff use this site only through the VPN Desk entrance: `https://<Desk Hostname or hub VPN address>` with **HTTPS Entrance** on, else `http://<hub VPN address>`. Administrator and managers are limited at once. An engineer is limited when their first device is older than **Onboarding Window (Minutes)**, so they can download its configuration first. Sign-in links opened outside the VPN send staff to the VPN Desk entrance, where they stay after signing in. Staff with a session on the public address see a page that moves them to the entrance, signed in, once the hub sees one of their devices connected, or when they click **I Am Connected**. That ends the public session.
