@@ -5,6 +5,7 @@ app_description = "Staff VPN control plane"
 app_email = "developers@frappe.io"
 app_license = "mit"
 export_python_type_annotations = True
+enforce_website_user_check = True
 
 add_to_apps_screen = [
     {
